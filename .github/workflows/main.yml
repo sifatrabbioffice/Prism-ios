@@ -15,21 +15,36 @@ jobs:
       - name: Install xcodegen
         run: brew install xcodegen
 
-      # ---------- 1) Python.xcframework ----------
+      # ---------- 1) Python.xcframework + python-stdlib ----------
       - name: Fetch Python.xcframework
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p Frameworks
-          gh release download 3.13-b16 \
-            --repo beeware/Python-Apple-support \
-            --pattern "Python-3.13-b16-iOS-support.tar.gz" \
-            --dir /tmp
-          tar -xzf /tmp/Python-3.13-b16-iOS-support.tar.gz -C Frameworks
-          mv Frameworks/Python-3.13-b16-iOS-support/Python.xcframework Frameworks/
-          ls -la Frameworks/Python.xcframework
+
+          # Python 3.13 latest build — beeware release
+          # ট্যাগ বদলাতে চাইলে: https://github.com/beeware/Python-Apple-support/releases
+          TAG="3.13-b19"
+          PYVER="3.13"
+          BUILD="${TAG#*-}"
+          ASSET="Python-${PYVER}-iOS-support.${BUILD}.tar.gz"
+          URL="https://github.com/beeware/Python-Apple-support/releases/download/${TAG}/${ASSET}"
+
+          echo "⬇️  $URL"
+          curl -fL --retry 3 -o /tmp/python-ios.tar.gz "$URL"
+          tar -xzf /tmp/python-ios.tar.gz -C Frameworks
+
+          # tarball root: Python.xcframework + python-stdlib (nested folder নেই)
+          test -d Frameworks/Python.xcframework
+          test -d Frameworks/python-stdlib
+          echo "✅ Python runtime extracted:"
+          ls -la Frameworks
 
       # ---------- 2) yt-dlp + certifi Python packages ----------
       - name: Fetch yt-dlp Python package
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p PythonPackages
           pip3 download yt-dlp certifi --no-deps -d /tmp/whl
           python3 - <<'PY'
@@ -40,9 +55,11 @@ jobs:
           print('✅ extracted:', os.listdir('PythonPackages'))
           PY
 
-      # ---------- 3) Swift source files ----------
+      # ---------- 3) Swift sources ----------
       - name: Write Swift sources
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p Sources/PrismDownloader
 
           cat > Sources/PrismDownloader/App.swift <<'EOF'
@@ -50,9 +67,7 @@ jobs:
 
           @main
           struct PrismApp: App {
-              var body: some Scene {
-                  WindowGroup { ContentView() }
-              }
+              var body: some Scene { WindowGroup { ContentView() } }
           }
 
           struct ContentView: View {
@@ -78,20 +93,11 @@ jobs:
               }
 
               func startDownload() {
-                  busy = true
-                  status = "Starting…"
-                  progress = 0
+                  busy = true; status = "Starting…"; progress = 0
                   PythonBridge.shared.download(
                       url: url,
-                      onProgress: { p in
-                          DispatchQueue.main.async { progress = p }
-                      },
-                      completion: { result in
-                          DispatchQueue.main.async {
-                              busy = false
-                              status = result
-                          }
-                      }
+                      onProgress: { p in DispatchQueue.main.async { progress = p } },
+                      completion: { r in DispatchQueue.main.async { busy = false; status = r } }
                   )
               }
           }
@@ -109,13 +115,11 @@ jobs:
                   guard !initialized else { return }
                   initialized = true
 
-                  // PYTHONHOME → bundled stdlib
                   guard let stdlib = Bundle.main.path(forResource: "python-stdlib", ofType: nil) else {
                       print("❌ python-stdlib missing"); return
                   }
                   setenv("PYTHONHOME", stdlib, 1)
 
-                  // PYTHONPATH → bundled packages (yt-dlp)
                   guard let pkgs = Bundle.main.path(forResource: "PythonPackages", ofType: nil) else {
                       print("❌ PythonPackages missing"); return
                   }
@@ -126,9 +130,10 @@ jobs:
                   print("✅ Python initialized")
               }
 
-              func download(url: String, onProgress: @escaping (Double) -> Void, completion: @escaping (String) -> Void) {
+              func download(url: String,
+                            onProgress: @escaping (Double) -> Void,
+                            completion: @escaping (String) -> Void) {
                   initialize()
-
                   DispatchQueue.global(qos: .userInitiated).async {
                       do {
                           let yt = Python.import("yt_dlp")
@@ -140,9 +145,7 @@ jobs:
                               "quiet": true,
                           ]
                           let hook: PythonObject = PythonObject { d in
-                              if let pct = d["_percent"] {
-                                  onProgress(pct.double ?? 0)
-                              }
+                              if let pct = d["_percent"] { onProgress(pct.double ?? 0) }
                           }
                           opts["progress_hooks"] = [hook]
                           try yt.YoutubeDL(opts).download([url])
@@ -162,9 +165,11 @@ jobs:
           }
           EOF
 
-      # ---------- 4) project.yml for xcodegen ----------
+      # ---------- 4) project.yml + Info.plist ----------
       - name: Write project.yml
+        shell: bash
         run: |
+          set -euo pipefail
           cat > project.yml <<'EOF'
           name: PrismDownloader
           options:
@@ -173,20 +178,20 @@ jobs:
               iOS: "15.0"
           settings:
             SWIFT_VERSION: "5.10"
-            IPHONEOS_DEPLOYMENT_TARGET: "15.0"
           targets:
             PrismDownloader:
               type: application
               platform: iOS
               sources:
                 - Sources/PrismDownloader
+              resources:
                 - path: PythonPackages
                   type: folder
-                  buildPhase: resources
-              resources:
-                - path: Frameworks/Python.xcframework
-                  buildPhase: resources
+                - path: Frameworks/python-stdlib
+                  type: folder
               dependencies:
+                - framework: Frameworks/Python.xcframework
+                  embed: false
                 - package: PythonKit
                   product: PythonKit
                 - package: FFmpeg-iOS
@@ -234,8 +239,7 @@ jobs:
             -archivePath build/Prism.xcarchive \
             CODE_SIGN_IDENTITY="" \
             CODE_SIGNING_REQUIRED=NO \
-            CODE_SIGNING_ALLOWED=NO \
-            | xcpretty
+            CODE_SIGNING_ALLOWED=NO
 
       # ---------- 7) Package IPA ----------
       - name: Package unsigned IPA
