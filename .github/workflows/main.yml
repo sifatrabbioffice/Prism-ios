@@ -1,373 +1,252 @@
-name: Build Unsigned iOS IPA (Prism Video + Direct)
+name: Build Unsigned iOS IPA (Python + yt-dlp + FFmpeg)
 
 on:
   workflow_dispatch:
   push:
-    tags:
-      - 'v*'
-
-concurrency:
-  group: build-ios-${{ github.ref }}
-  cancel-in-progress: true
+    tags: ['v*']
 
 jobs:
-  build-ios-unsigned:
+  build:
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - name: Setup Xcode
+        run: sudo xcode-select -s /Applications/Xcode.app
 
-      - uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: app/package-lock.json
+      - name: Install xcodegen
+        run: brew install xcodegen
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app/src-tauri -> target
-
-      - name: Install CocoaPods
-        shell: bash
+      # ---------- 1) Python.xcframework ----------
+      - name: Fetch Python.xcframework
         run: |
-          set -euo pipefail
-          command -v pod >/dev/null 2>&1 || brew install cocoapods
-          pod --version
+          mkdir -p Frameworks
+          gh release download 3.13-b16 \
+            --repo beeware/Python-Apple-support \
+            --pattern "Python-3.13-b16-iOS-support.tar.gz" \
+            --dir /tmp
+          tar -xzf /tmp/Python-3.13-b16-iOS-support.tar.gz -C Frameworks
+          mv Frameworks/Python-3.13-b16-iOS-support/Python.xcframework Frameworks/
+          ls -la Frameworks/Python.xcframework
 
-      - name: Install frontend dependencies
-        shell: bash
-        run: npm ci --prefix app
-
-      # ============================================================
-      # WRITE RUST BACKEND — Prism prism-video + direct fallback
-      # ============================================================
-      - name: Write Rust backend
-        shell: bash
+      # ---------- 2) yt-dlp + certifi Python packages ----------
+      - name: Fetch yt-dlp Python package
         run: |
-          set -euo pipefail
-          mkdir -p app/src-tauri/src
+          mkdir -p PythonPackages
+          pip3 download yt-dlp certifi --no-deps -d /tmp/whl
+          python3 - <<'PY'
+          import zipfile, glob, os
+          for whl in glob.glob('/tmp/whl/*.whl'):
+              with zipfile.ZipFile(whl) as z:
+                  z.extractall('PythonPackages')
+          print('✅ extracted:', os.listdir('PythonPackages'))
+          PY
 
-          # ---- Cargo.toml ----
-          cat > app/src-tauri/Cargo.toml << 'EOF'
-          [package]
-          name = "app"
-          version = "0.1.0"
-          edition = "2021"
+      # ---------- 3) Swift source files ----------
+      - name: Write Swift sources
+        run: |
+          mkdir -p Sources/PrismDownloader
 
-          [lib]
-          name = "app_lib"
-          crate-type = ["staticlib", "cdylib", "rlib"]
+          cat > Sources/PrismDownloader/App.swift <<'EOF'
+          import SwiftUI
 
-          [build-dependencies]
-          tauri-build = { version = "2", features = [] }
-
-          [dependencies]
-          tauri = { version = "2", features = [] }
-          serde = { version = "1", features = ["derive"] }
-          serde_json = "1"
-          reqwest = { version = "0.12", features = ["stream", "rustls-tls"], default-features = false }
-          tokio = { version = "1", features = ["full"] }
-          futures-util = "0.3"
-          dirs = "5"
-          # ---- Prism video system (extracted from crates/prism-video) ----
-          prism-video = { git = "https://github.com/FortoGraphy/prism-download-manager", tag = "v1.3.3" }
-          tokio-util = "0.7"
-
-          [features]
-          custom-protocol = ["tauri/custom-protocol"]
-          EOF
-
-          cat > app/src-tauri/build.rs << 'EOF'
-          fn main() { tauri_build::build() }
-          EOF
-
-          cat > app/src-tauri/src/main.rs << 'EOF'
-          #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-          fn main() { app_lib::run(); }
-          EOF
-
-          # ---- download.rs (direct + Prism video) ----
-          cat > app/src-tauri/src/download.rs << 'EOF'
-          use std::path::PathBuf;
-          use futures_util::StreamExt;
-          use tokio::io::AsyncWriteExt;
-          use tauri::{command, Emitter};
-
-          fn downloads_dir() -> Result<PathBuf, String> {
-              let dir = dirs::document_dir()
-                  .ok_or_else(|| "No Documents dir".to_string())?
-                  .join("PrismDownloads");
-              std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-              Ok(dir)
+          @main
+          struct PrismApp: App {
+              var body: some Scene {
+                  WindowGroup { ContentView() }
+              }
           }
 
-          fn filename_from_url(url: &str) -> String {
-              url.split('?').next().unwrap_or("download")
-                  .rsplit('/').next().filter(|s| !s.is_empty())
-                  .unwrap_or("file.bin").to_string()
+          struct ContentView: View {
+              @State private var url: String = ""
+              @State private var status: String = "Ready."
+              @State private var progress: Double = 0
+              @State private var busy = false
+
+              var body: some View {
+                  VStack(spacing: 16) {
+                      Text("⬇️ Prism Downloader").font(.title2).bold()
+                      TextField("https://youtube.com/watch?v=...", text: $url)
+                          .textFieldStyle(.roundedBorder)
+                          .autocapitalization(.none)
+                          .disableAutocorrection(true)
+                      Button("Download") { startDownload() }
+                          .buttonStyle(.borderedProminent)
+                          .disabled(busy || url.isEmpty)
+                      ProgressView(value: progress)
+                      Text(status).font(.footnote).foregroundStyle(.secondary)
+                      Spacer()
+                  }.padding()
+              }
+
+              func startDownload() {
+                  busy = true
+                  status = "Starting…"
+                  progress = 0
+                  PythonBridge.shared.download(
+                      url: url,
+                      onProgress: { p in
+                          DispatchQueue.main.async { progress = p }
+                      },
+                      completion: { result in
+                          DispatchQueue.main.async {
+                              busy = false
+                              status = result
+                          }
+                      }
+                  )
+              }
           }
+          EOF
 
-          // ---------- Direct URL download (any server) ----------
-          #[command]
-          pub async fn download_url(app: tauri::AppHandle, url: String) -> Result<String, String> {
-              let dir = downloads_dir()?;
-              let fname = filename_from_url(&url);
-              let dest = dir.join(&fname);
+          cat > Sources/PrismDownloader/PythonBridge.swift <<'EOF'
+          import Foundation
+          import PythonKit
 
-              let client = reqwest::Client::builder()
-                  .user_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")
-                  .build().map_err(|e| e.to_string())?;
+          final class PythonBridge {
+              static let shared = PythonBridge()
+              private var initialized = false
 
-              let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
-              if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
+              func initialize() {
+                  guard !initialized else { return }
+                  initialized = true
 
-              let total = resp.content_length().unwrap_or(0);
-              let mut file = tokio::fs::File::create(&dest).await.map_err(|e| e.to_string())?;
-              let mut stream = resp.bytes_stream();
-              let mut downloaded: u64 = 0;
-              let mut last_emit: u64 = 0;
+                  // PYTHONHOME → bundled stdlib
+                  guard let stdlib = Bundle.main.path(forResource: "python-stdlib", ofType: nil) else {
+                      print("❌ python-stdlib missing"); return
+                  }
+                  setenv("PYTHONHOME", stdlib, 1)
 
-              while let Some(chunk) = stream.next().await {
-                  let chunk = chunk.map_err(|e| e.to_string())?;
-                  file.write_all(&chunk).await.map_err(|e| e.to_string())?;
-                  downloaded += chunk.len() as u64;
-                  if downloaded - last_emit > 200_000 || (total > 0 && downloaded == total) {
-                      last_emit = downloaded;
-                      let _ = app.emit("download://progress", serde_json::json!({
-                          "filename": fname, "bytes": downloaded, "total": total
-                      }));
+                  // PYTHONPATH → bundled packages (yt-dlp)
+                  guard let pkgs = Bundle.main.path(forResource: "PythonPackages", ofType: nil) else {
+                      print("❌ PythonPackages missing"); return
+                  }
+                  let old = ProcessInfo.processInfo.environment["PYTHONPATH"] ?? ""
+                  setenv("PYTHONPATH", "\(pkgs):\(old)", 1)
+
+                  Py_Initialize()
+                  print("✅ Python initialized")
+              }
+
+              func download(url: String, onProgress: @escaping (Double) -> Void, completion: @escaping (String) -> Void) {
+                  initialize()
+
+                  DispatchQueue.global(qos: .userInitiated).async {
+                      do {
+                          let yt = Python.import("yt_dlp")
+                          let opts: PythonObject = [
+                              "format": "bestvideo+bestaudio/best",
+                              "outtmpl": "\(self.documentsDir())/%(title)s.%(ext)s",
+                              "merge_output_format": "mp4",
+                              "no_playlist": true,
+                              "quiet": true,
+                          ]
+                          let hook: PythonObject = PythonObject { d in
+                              if let pct = d["_percent"] {
+                                  onProgress(pct.double ?? 0)
+                              }
+                          }
+                          opts["progress_hooks"] = [hook]
+                          try yt.YoutubeDL(opts).download([url])
+                          completion("✅ Saved to Files → Prism")
+                      } catch {
+                          completion("❌ \(error)")
+                      }
                   }
               }
-              file.flush().await.map_err(|e| e.to_string())?;
-              Ok(dest.to_string_lossy().to_string())
-          }
 
-          // ---------- Prism VideoService (yt-dlp + ffmpeg) ----------
-          #[command]
-          pub async fn video_download(app: tauri::AppHandle, url: String) -> Result<String, String> {
-              use prism_video::{
-                  VideoService, VideoOptions, RequestContext, YtDlpJob,
-                  CancellationToken,
-              };
-              use tokio::sync::mpsc::unbounded_channel;
-
-              let dir = downloads_dir()?;
-              let tools_dir = dir.join("tools");
-
-              // Prism-এর VideoService — এটাই Prism app-এ video download engine
-              let svc = VideoService::new(tools_dir.clone(), VideoOptions::default());
-
-              // ট্রাই: managed yt-dlp/ffmpeg install (iPhone-এ সাধারণত fail করবে)
-              let _ = svc.ensure_tools(|_p| {}).await;
-
-              // yt-dlp job তৈরি — Prism-এর YtDlpJob স্ট্রাকচার অনুযায়ী
-              let job = YtDlpJob {
-                  url: url.clone(),
-                  args: vec![
-                      "-f".into(), "bestvideo+bestaudio/best".into(),
-                      "--merge-output-format".into(), "mp4".into(),
-                      "--no-playlist".into(),
-                  ],
-                  output_dir: dir.clone(),
-                  context: RequestContext::default(),
-                  reason: "ios-manual".into(),
-                  section: None,
-              };
-
-              let (tx, mut rx) = unbounded_channel();
-              let cancel = CancellationToken::new();
-
-              // progress forwarding → Tauri events
-              let app_clone = app.clone();
-              tokio::spawn(async move {
-                  while let Some(p) = rx.recv().await {
-                      let _ = app_clone.emit("download://progress", serde_json::json!({
-                          "filename": "video", "bytes": 0, "total": 0,
-                          "stage": format!("{:?}", p.stage)
-                      }));
-                  }
-              });
-
-              let file = svc.run_ytdlp(&job, tx, cancel).await
-                  .map_err(|e| format!("Prism video error: {e}"))?;
-
-              Ok(file.to_string_lossy().to_string())
-          }
-
-          #[command]
-          pub fn downloads_path() -> Result<String, String> {
-              downloads_dir().map(|p| p.to_string_lossy().to_string())
-          }
-          EOF
-
-          cat > app/src-tauri/src/lib.rs << 'EOF'
-          mod download;
-
-          #[cfg_attr(mobile, tauri::mobile_entry_point)]
-          pub fn run() {
-              tauri::Builder::default()
-                  .invoke_handler(tauri::generate_handler![
-                      download::download_url,
-                      download::video_download,
-                      download::downloads_path,
-                  ])
-                  .setup(|_app| { let _ = download::downloads_path(); Ok(()) })
-                  .run(tauri::generate_context!())
-                  .expect("error while running tauri application");
-          }
-          EOF
-
-          echo "✅ Rust backend written (prism-video + direct)"
-
-      # ============================================================
-      # WRITE FRONTEND — two buttons
-      # ============================================================
-      - name: Write frontend
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p app/dist
-
-          cat > app/dist/index.html << 'EOF'
-          <!doctype html>
-          <html lang="en"><head>
-          <meta charset="utf-8"/>
-          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
-          <title>Prism iOS Downloader</title>
-          <style>
-            :root{color-scheme:dark}*{box-sizing:border-box}
-            body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:20px;
-              background:#0d1117;color:#e6edf3;padding-top:calc(env(safe-area-inset-top)+16px);
-              padding-bottom:calc(env(safe-area-inset-bottom)+16px)}
-            h1{font-size:22px;margin:0 0 4px}.sub{color:#8b949e;font-size:13px;margin-bottom:16px}
-            input[type=url]{width:100%;padding:14px;border-radius:10px;border:1px solid #30363d;
-              background:#161b22;color:#e6edf3;font-size:16px}
-            button{width:100%;margin-top:10px;padding:14px;border-radius:10px;border:none;
-              font-size:16px;font-weight:600;background:#2f81f7;color:#fff}
-            button.alt{background:#238636}button:disabled{opacity:.5}
-            .card{margin-top:16px;padding:14px;background:#161b22;border:1px solid #30363d;
-              border-radius:10px;font-size:13px;word-break:break-all}
-            .progress{height:6px;background:#30363d;border-radius:3px;overflow:hidden;margin-top:8px}
-            .progress>div{height:100%;background:#2f81f7;transition:width .2s}
-            .ok{color:#3fb950}.err{color:#f85149}.hint{color:#8b949e;font-size:12px;margin-top:8px}
-          </style></head><body>
-            <h1>⬇️ Prism iOS Downloader</h1>
-            <div class="sub">Direct URL বা Prism video system (yt-dlp)</div>
-            <input id="url" type="url" placeholder="https://example.com/video.mp4" autocomplete="off"/>
-            <button id="direct" onclick="dl('direct')">Direct Download (any URL)</button>
-            <button id="video" class="alt" onclick="dl('video')">Video Download (Prism / yt-dlp)</button>
-            <div class="card" id="status">Ready.</div>
-            <div class="card"><b>📁 Save location:</b><br>Files → On My iPhone → <b>Prism</b> → <b>PrismDownloads</b></div>
-            <div class="hint">Direct: যেকোনো .mp4/.mp3/.m3u8 লিংক। Video: Prism-এর yt-dlp system — device-এ yt-dlp+ffmpeg থাকলে YouTube/1800+ site কাজ করবে (jailbroken/TrollStore + Procursus)।</div>
-            <script>
-              const invoke=window.__TAURI__.core.invoke, listen=window.__TAURI__.event.listen;
-              const statusEl=document.getElementById('status');
-              function fmt(b){if(!b)return'0 B';const u=['B','KB','MB','GB'];let i=0,n=b;
-                while(n>=1024&&i<u.length-1){n/=1024;i++}return n.toFixed(1)+' '+u[i]}
-              listen('download://progress',e=>{const p=e.payload;
-                const pct=p.total?Math.round(p.bytes/p.total*100):0;
-                statusEl.innerHTML=`<div><b>${p.filename||'file'}</b></div>
-                  <div class="progress"><div style="width:${pct}%"></div></div>
-                  <div>${fmt(p.bytes)} ${p.total?'/ '+fmt(p.total):''} ${pct?'('+pct+'%)':''} ${p.stage||''}</div>`});
-              async function dl(mode){
-                const url=document.getElementById('url').value.trim();if(!url)return;
-                const b1=document.getElementById('direct'),b2=document.getElementById('video');
-                b1.disabled=b2.disabled=true;statusEl.textContent='Starting…';
-                try{
-                  const cmd=mode==='direct'?'download_url':'video_download';
-                  const path=await invoke(cmd,{url});
-                  statusEl.innerHTML=`<span class="ok">✅ Saved:</span> ${path}`;
-                }catch(e){
-                  statusEl.innerHTML=`<span class="err">❌ ${e}</span>`;
-                }finally{b1.disabled=b2.disabled=false}
+              private func documentsDir() -> String {
+                  let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                  let path = d.appendingPathComponent("PrismDownloads").path
+                  try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
+                  return path
               }
-            </script>
-          </body></html>
-          EOF
-          echo "✅ Frontend written"
-
-      - name: Write Tauri config
-        shell: bash
-        run: |
-          set -euo pipefail
-          cat > app/src-tauri/tauri.conf.json << 'EOF'
-          {
-            "$schema": "https://schema.tauri.app/config/2",
-            "productName": "Prism",
-            "version": "0.1.0",
-            "identifier": "com.prism.downloader",
-            "build": { "frontendDist": "../dist" },
-            "app": {
-              "windows": [{ "title": "Prism", "width": 420, "height": 800, "resizable": false }],
-              "withGlobalTauri": true,
-              "security": { "csp": null }
-            },
-            "bundle": {
-              "active": true,
-              "targets": "all",
-              "icon": ["icons/32x32.png","icons/128x128.png","icons/icon.icns","icons/icon.ico"],
-              "iOS": { "minimumSystemVersion": "14.0" }
-            }
           }
           EOF
-          echo "✅ tauri.conf.json written"
 
-      - name: Verify Tauri CLI
-        shell: bash
+      # ---------- 4) project.yml for xcodegen ----------
+      - name: Write project.yml
         run: |
-          set -euo pipefail
-          npx tauri ios build --help | grep -q -- "--no-sign" || { echo "❌ Tauri CLI too old"; exit 1; }
+          cat > project.yml <<'EOF'
+          name: PrismDownloader
+          options:
+            bundleIdPrefix: com.prism
+            deploymentTarget:
+              iOS: "15.0"
+          settings:
+            SWIFT_VERSION: "5.10"
+            IPHONEOS_DEPLOYMENT_TARGET: "15.0"
+          targets:
+            PrismDownloader:
+              type: application
+              platform: iOS
+              sources:
+                - Sources/PrismDownloader
+                - path: PythonPackages
+                  type: folder
+                  buildPhase: resources
+              resources:
+                - path: Frameworks/Python.xcframework
+                  buildPhase: resources
+              dependencies:
+                - package: PythonKit
+                  product: PythonKit
+                - package: FFmpeg-iOS
+                  product: FFmpeg-iOS
+              settings:
+                PRODUCT_BUNDLE_IDENTIFIER: com.prism.downloader
+                INFOPLIST_FILE: Info.plist
+                CODE_SIGNING_ALLOWED: "NO"
+                CODE_SIGNING_REQUIRED: "NO"
+          packages:
+            PythonKit:
+              url: https://github.com/pvieito/PythonKit
+              from: 0.4.0
+            FFmpeg-iOS:
+              url: https://github.com/kewlbear/FFmpeg-iOS
+              from: 0.0.4
+          EOF
 
-      - name: Init iOS project
-        shell: bash
-        run: |
-          set -euo pipefail
-          rm -rf app/src-tauri/gen/apple
-          cd app && npx tauri ios init --ci
+          cat > Info.plist <<'EOF'
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>CFBundleDisplayName</key><string>Prism</string>
+            <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
+            <key>CFBundleVersion</key><string>1</string>
+            <key>UIFileSharingEnabled</key><true/>
+            <key>LSSupportsOpeningDocumentsInPlace</key><true/>
+            <key>NSAppTransportSecurity</key>
+            <dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+          </dict></plist>
+          EOF
 
-      - name: Patch Info.plist
-        shell: bash
-        run: |
-          set -euo pipefail
-          PLIST="$(find app/src-tauri/gen/apple -name Info.plist | head -1)"
-          [ -z "$PLIST" ] && { echo "⚠️ no plist"; exit 0; }
-          PB=/usr/libexec/PlistBuddy
-          $PB -c "Add :UIFileSharingEnabled bool true" "$PLIST" 2>/dev/null || $PB -c "Set :UIFileSharingEnabled true" "$PLIST"
-          $PB -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST" 2>/dev/null || $PB -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
-          $PB -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
-          $PB -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" 2>/dev/null || true
-          echo "✅ patched"
+      # ---------- 5) Generate Xcode project ----------
+      - name: Generate Xcode project
+        run: xcodegen generate
 
-      - name: Build unsigned IPA
-        shell: bash
+      # ---------- 6) Build unsigned archive ----------
+      - name: Build unsigned archive
         run: |
-          set -euo pipefail
-          cd app && npx tauri ios build --no-sign --target aarch64
+          xcodebuild archive \
+            -project PrismDownloader.xcodeproj \
+            -scheme PrismDownloader \
+            -configuration Release \
+            -sdk iphoneos \
+            -archivePath build/Prism.xcarchive \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            | xcpretty
 
-      - name: Collect IPA
-        shell: bash
+      # ---------- 7) Package IPA ----------
+      - name: Package unsigned IPA
         run: |
-          set -euo pipefail
-          mkdir -p dist/ios
-          IPA="$(find app/src-tauri/gen/apple/build -name '*.ipa' | head -1)"
-          [ -z "$IPA" ] && { echo "❌ No IPA"; exit 1; }
-          cp "$IPA" dist/ios/Prism-Unsigned.ipa
-          ls -lh dist/ios/
+          mkdir -p dist/Payload
+          cp -R build/Prism.xcarchive/Products/Applications/PrismDownloader.app dist/Payload/
+          cd dist && zip -r Prism-Unsigned.ipa Payload
+          ls -lh Prism-Unsigned.ipa
 
       - uses: actions/upload-artifact@v4
         with:
           name: prism-ios-unsigned-ipa
-          path: dist/ios/Prism-Unsigned.ipa
+          path: dist/Prism-Unsigned.ipa
           retention-days: 14
-
-      - name: Attach to Release (on tag)
-        if: startsWith(github.ref, 'refs/tags/v')
-        uses: softprops/action-gh-release@v2
-        with:
-          files: dist/ios/Prism-Unsigned.ipa
-          generate_release_notes: true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
