@@ -58,12 +58,9 @@ jobs:
             <title>Prism</title>
             <style>
               * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-              html, body {
-                margin: 0; padding: 0; min-height: 100%;
+              html, body { margin: 0; padding: 0; min-height: 100%;
                 font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                background: linear-gradient(135deg, #1a73e8 0%, #0b3d91 100%);
-                color: #fff;
-              }
+                background: linear-gradient(135deg, #1a73e8 0%, #0b3d91 100%); color: #fff; }
               .wrap { display: flex; flex-direction: column; min-height: 100vh;
                 padding: env(safe-area-inset-top) 20px env(safe-area-inset-bottom); }
               header { padding: 24px 0 16px; text-align: center; }
@@ -97,10 +94,7 @@ jobs:
           </head>
           <body>
             <div class="wrap">
-              <header>
-                <h1>Prism</h1>
-                <div class="sub">Download Manager · iOS</div>
-              </header>
+              <header><h1>Prism</h1><div class="sub">Download Manager · iOS</div></header>
               <div class="card">
                 <label for="url">URL to download</label>
                 <input id="url" type="url" placeholder="https://example.com/file.zip"
@@ -125,17 +119,14 @@ jobs:
               go.addEventListener("click", async () => {
                 const url = input.value.trim();
                 if (!url) { setStatus("Enter a URL first.", "error"); return; }
-                go.disabled = true;
-                setStatus("Downloading…");
+                go.disabled = true; setStatus("Downloading…");
                 const t0 = Date.now();
                 try {
                   const r = await invoke("download", { url });
                   setStatus("✅ " + r + "\n⏱ " + (Date.now() - t0) + " ms", "ok");
                 } catch (e) {
                   setStatus("❌ " + (e && e.message ? e.message : e), "error");
-                } finally {
-                  go.disabled = false;
-                }
+                } finally { go.disabled = false; }
               });
               $("pingBtn").addEventListener("click", async () => {
                 try { setStatus("✓ " + await invoke("ping"), "ok"); }
@@ -257,10 +248,7 @@ jobs:
               "targets": ["app"],
               "icon": ["icons/icon.png"],
               "iOS": {
-                "minimumSystemVersion": "14.0",
-                "infoPlist": {
-                  "NSAppTransportSecurity": { "NSAllowsArbitraryLoads": true }
-                }
+                "minimumSystemVersion": "14.0"
               }
             }
           }
