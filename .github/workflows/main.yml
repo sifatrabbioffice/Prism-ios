@@ -13,90 +13,27 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
-      - name: Diagnose repo structure
-        run: |
-          echo "════════ TOP LEVEL ════════"
-          ls -la
-          echo "════════ TREE (depth 3, no node_modules/target/.git) ════════"
-          find . -maxdepth 3 -not -path '*/node_modules/*' -not -path '*/.git/*' -not -path '*/target/*' | sort | head -200
-          echo "════════ tauri.conf.* (depth 8) ════════"
-          find . -maxdepth 8 -name 'tauri.conf.*' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | head
-          echo "════════ Cargo.toml (depth 8) ════════"
-          find . -maxdepth 8 -name 'Cargo.toml' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | head
-          echo "════════ .rs files referencing tauri:: ════════"
-          grep -rl 'tauri::' --include='*.rs' . 2>/dev/null | head -10
-          echo "════════ .swift files ════════"
-          find . -maxdepth 5 -name '*.swift' 2>/dev/null | head -10
-
-      - name: Discover (or create) Tauri config
-        id: paths
+      # ─────────────────────────────────────────────────────────────
+      # STEP 1 — Verify repo structure (fail fast with clear message)
+      # ─────────────────────────────────────────────────────────────
+      - name: Verify Prism repo
         run: |
           set -e
-          CONF=$(find . -maxdepth 8 \( -name 'tauri.conf.json' -o -name 'tauri.conf.json5' -o -name 'tauri.conf.toml' \) -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | head -1)
-
-          if [ -z "$CONF" ]; then
-            echo "⚠️  No tauri.conf.* found. Trying to scaffold one..."
-            # Try to locate src-tauri or a directory containing main.rs/lib.rs with tauri::
-            TAURI_RS=$(grep -rl 'tauri::' --include='*.rs' . 2>/dev/null | head -1)
-            if [ -n "$TAURI_RS" ]; then
-              SRC_TAURI=$(dirname "$(dirname "$TAURI_RS")")
-            else
-              SRC_TAURI=$(find . -maxdepth 5 -type d -name 'src-tauri' -not -path '*/node_modules/*' -not -path '*/target/*' 2>/dev/null | head -1)
-            fi
-
-            if [ -z "$SRC_TAURI" ]; then
-              echo "❌ No Rust+Tauri source found (no src-tauri, no tauri:: usages)."
-              echo "❌ This repo is NOT a Tauri project. Cannot build IPA."
-              exit 1
-            fi
-
-            echo "▶ Scaffolding minimal tauri.conf.json at: $SRC_TAURI/tauri.conf.json"
-            cat > "$SRC_TAURI/tauri.conf.json" <<'CONF'
-          {
-            "$schema": "https://schema.tauri.app/config/2",
-            "productName": "Prism",
-            "version": "1.0.0",
-            "identifier": "com.prism.downloadmanager",
-            "build": {
-              "frontendDist": "../dist"
-            },
-            "app": {
-              "windows": [
-                {
-                  "label": "main",
-                  "title": "Prism",
-                  "width": 1320,
-                  "height": 820,
-                  "visible": true
-                }
-              ],
-              "security": { "csp": null }
-            },
-            "bundle": {
-              "active": true,
-              "targets": ["app"],
-              "icon": ["icons/icon.png"]
-            }
-          }
-          CONF
-            CONF="$SRC_TAURI/tauri.conf.json"
+          if [ ! -f app/src-tauri/tauri.conf.json ]; then
+            echo "❌ app/src-tauri/tauri.conf.json missing."
+            echo "→ You are NOT in the FortoGraphy/prism-download-manager repo."
+            echo "→ Fork it (or clone it) and push this workflow to its main branch."
+            echo "--- repo tree ---"
+            find . -maxdepth 3 -not -path '*/.git/*' | sort | head -100
+            exit 1
           fi
+          echo "✅ Prism repo detected"
+          echo "--- app/src-tauri ---"
+          ls -la app/src-tauri
 
-          SRC_TAURI=$(dirname "$CONF")
-          TAURI_DIR=$(dirname "$SRC_TAURI")
-
-          echo "TAURI_CONF=$CONF"        >> "$GITHUB_OUTPUT"
-          echo "SRC_TAURI=$SRC_TAURI"    >> "$GITHUB_OUTPUT"
-          echo "TAURI_DIR=$TAURI_DIR"    >> "$GITHUB_OUTPUT"
-
-          echo "──────── discovered ────────"
-          echo "tauri.conf.json : $CONF"
-          echo "src-tauri dir   : $SRC_TAURI"
-          echo "tauri app dir   : $TAURI_DIR"
-          [ -f "$TAURI_DIR/package.json" ] && echo "package.json    : yes" || echo "package.json    : no"
-          [ -f "$SRC_TAURI/Cargo.toml"   ] && echo "Cargo.toml      : yes" || echo "Cargo.toml      : no"
-          [ -f "$SRC_TAURI/src/main.rs"  ] && echo "main.rs         : yes" || echo "main.rs         : no"
-
+      # ─────────────────────────────────────────────────────────────
+      # STEP 2 — Install toolchain
+      # ─────────────────────────────────────────────────────────────
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -107,91 +44,60 @@ jobs:
         with:
           targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
 
-      - name: Install system tools
+      - name: Install CocoaPods + ffmpeg
         run: brew install cocoapods ffmpeg
 
-      - name: Install JS deps (tauri app)
-        env:
-          TAURI_DIR: ${{ steps.paths.outputs.TAURI_DIR }}
+      # ─────────────────────────────────────────────────────────────
+      # STEP 3 — Install JS deps + Tauri CLI
+      # ─────────────────────────────────────────────────────────────
+      - name: Install JS dependencies
         run: |
-          if [ -f "$TAURI_DIR/package.json" ]; then
-            (npm ci --prefix "$TAURI_DIR" || npm install --prefix "$TAURI_DIR")
-          else
-            echo "no package.json — skipping"
-          fi
-        continue-on-error: true
+          cd app
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+          npm install -D @tauri-apps/cli@^2
 
-      - name: Patch Cargo.toml — comment out desktop-only deps
-        env:
-          CARGO: ${{ steps.paths.outputs.SRC_TAURI }}/Cargo.toml
+      # ─────────────────────────────────────────────────────────────
+      # STEP 4 — Create iOS capability file (inside YAML)
+      # ─────────────────────────────────────────────────────────────
+      - name: Create iOS capability file
         run: |
-          [ -f "$CARGO" ] || { echo "no Cargo.toml — skipping"; exit 0; }
-          python3 - "$CARGO" <<'EOF'
-          import sys
-          p = sys.argv[1]; txt = open(p).read()
-          DESKTOP = {"window-vibrancy","tauri-plugin-autostart","tauri-plugin-single-instance",
-                     "tauri-plugin-global-shortcut","tauri-plugin-window-state","tauri-plugin-updater",
-                     "arboard","prism-native-host"}
-          out, in_dep = [], False
-          for line in txt.splitlines():
-              s = line.strip()
-              if s.startswith("[") and "dependencies" in s and "target." not in s:
-                  in_dep=True; out.append(line); continue
-              if s.startswith("["):
-                  in_dep=False; out.append(line); continue
-              if in_dep:
-                  key = s.split("=",1)[0].split(".",1)[0].strip().strip('"')
-                  if key in DESKTOP:
-                      out.append("# [ios-disabled] "+line); continue
-              out.append(line)
-          open(p,"w").write("\n".join(out)); print("Cargo.toml patched:", p)
-          EOF
-        continue-on-error: true
+          mkdir -p app/src-tauri/capabilities
+          cat > app/src-tauri/capabilities/ios.json <<'CAP'
+          {
+            "identifier": "ios-capability",
+            "description": "iOS runtime permissions for Prism",
+            "platforms": ["iOS"],
+            "permissions": [
+              "core:default",
+              "core:window:allow-close",
+              "core:window:allow-minimize",
+              "core:webview:allow-internal-toggle-devtools",
+              "dialog:default",
+              "notification:default",
+              "opener:default",
+              "fs:default"
+            ]
+          }
+          CAP
+          echo "✓ capabilities/ios.json created"
 
-      - name: Patch main.rs / lib.rs — gate desktop modules
-        env:
-          MAIN_RS: ${{ steps.paths.outputs.SRC_TAURI }}/src/main.rs
-          LIB_RS: ${{ steps.paths.outputs.SRC_TAURI }}/src/lib.rs
-        run: |
-          python3 - "$MAIN_RS" "$LIB_RS" <<'EOF'
-          import os, re, sys
-          DESKTOP = {"tray","windows","updates","integration","send","packaged","announcements"}
-          for p in sys.argv[1:]:
-              if not os.path.exists(p): continue
-              out=[]
-              for line in open(p).read().splitlines():
-                  m = re.match(r'^(pub\s+)?mod\s+(\w+)\s*;', line.strip())
-                  if m and m.group(2) in DESKTOP: out.append("#[cfg(desktop)]")
-                  out.append(line)
-              open(p,"w").write("\n".join(out)); print("patched:", p)
-          EOF
-        continue-on-error: true
-
-      - name: Patch base tauri.conf.json (remove "ios" target if present)
-        env:
-          CONF: ${{ steps.paths.outputs.TAURI_CONF }}
-        run: |
-          python3 - "$CONF" <<'EOF'
-          import json, sys
-          p = sys.argv[1]; cfg = json.load(open(p))
-          b = cfg.setdefault("bundle", {})
-          t = b.get("targets")
-          if isinstance(t, list) and "ios" in t:
-              b["targets"] = [x for x in t if x != "ios"] or "all"
-          json.dump(cfg, open(p,"w"), indent=2)
-          print("targets now:", b.get("targets"))
-          EOF
-
+      # ─────────────────────────────────────────────────────────────
+      # STEP 5 — Create iOS config override (inside YAML)
+      # ─────────────────────────────────────────────────────────────
       - name: Create iOS config override
-        env:
-          SRC_TAURI: ${{ steps.paths.outputs.SRC_TAURI }}
         run: |
-          cat > "$SRC_TAURI/tauri.ios.conf.json" <<'EOF'
+          cat > app/src-tauri/tauri.ios.conf.json <<'CONF'
           {
             "app": {
               "windows": [
-                { "label": "main", "title": "Prism", "url": "index.html",
-                  "width": 1320, "height": 820, "visible": true }
+                {
+                  "label": "main",
+                  "title": "Prism",
+                  "url": "index.html",
+                  "width": 1320,
+                  "height": 820,
+                  "visible": true
+                }
               ]
             },
             "bundle": {
@@ -205,62 +111,172 @@ jobs:
                   "NSPhotoLibraryUsageDescription": "Prism needs photo library access",
                   "NSMicrophoneUsageDescription": "Prism needs microphone access",
                   "NSDocumentsFolderUsageDescription": "Prism saves downloads in Documents",
-                  "NSDownloadsFolderUsageDescription": "Prism saves downloads in Downloads"
+                  "NSDownloadsFolderUsageDescription": "Prism saves downloads in Downloads",
+                  "UIFileSharingEnabled": true,
+                  "LSSupportsOpeningDocumentsInPlace": true
                 }
               }
             }
           }
-          EOF
-          echo "override written: $SRC_TAURI/tauri.ios.conf.json"
+          CONF
+          echo "✓ tauri.ios.conf.json created"
 
-      - name: Install Tauri CLI v2
-        env:
-          TAURI_DIR: ${{ steps.paths.outputs.TAURI_DIR }}
+      # ─────────────────────────────────────────────────────────────
+      # STEP 6 — Remove invalid "ios" from base targets if present
+      # ─────────────────────────────────────────────────────────────
+      - name: Patch base tauri.conf.json
         run: |
-          if [ -f "$TAURI_DIR/package.json" ]; then
-            npm install -D @tauri-apps/cli@^2 --prefix "$TAURI_DIR"
-          else
-            npm install -g @tauri-apps/cli@^2
+          python3 - <<'PY'
+          import json
+          p = "app/src-tauri/tauri.conf.json"
+          cfg = json.load(open(p))
+          b = cfg.setdefault("bundle", {})
+          t = b.get("targets")
+          if isinstance(t, list) and "ios" in t:
+              b["targets"] = [x for x in t if x != "ios"] or "all"
+              json.dump(cfg, open(p,"w"), indent=2)
+              print("removed 'ios' from targets")
+          else:
+              print("base targets unchanged:", t)
+          PY
+
+      # ─────────────────────────────────────────────────────────────
+      # STEP 7 — Patch Cargo.toml: comment out desktop-only deps
+      # ─────────────────────────────────────────────────────────────
+      - name: Patch Cargo.toml
+        run: |
+          python3 - <<'PY'
+          p = "app/src-tauri/Cargo.toml"
+          txt = open(p).read()
+          DESKTOP = {
+            "window-vibrancy",
+            "tauri-plugin-autostart",
+            "tauri-plugin-single-instance",
+            "tauri-plugin-global-shortcut",
+            "tauri-plugin-window-state",
+            "tauri-plugin-updater",
+            "tauri-plugin-process",
+            "arboard",
+            "prism-native-host",
+            "tauri-plugin-os",
+            "tauri-plugin-shell",
+          }
+          out, in_dep = [], False
+          for line in txt.splitlines():
+              s = line.strip()
+              if s.startswith("[") and "dependencies" in s and "target." not in s:
+                  in_dep = True; out.append(line); continue
+              if s.startswith("["):
+                  in_dep = False; out.append(line); continue
+              if in_dep:
+                  key = s.split("=",1)[0].split(".",1)[0].strip().strip('"')
+                  if key in DESKTOP:
+                      out.append("# [ios-disabled] " + line); continue
+              out.append(line)
+          # remove externalBin-related features if present in [features]
+          final = "\n".join(out)
+          open(p,"w").write(final)
+          print("✓ Cargo.toml patched")
+          PY
+
+      # ─────────────────────────────────────────────────────────────
+      # STEP 8 — Patch main.rs / lib.rs: gate desktop modules
+      # ─────────────────────────────────────────────────────────────
+      - name: Patch Rust entry points
+        run: |
+          python3 - <<'PY'
+          import os, re
+          DESKTOP_MODS = {
+            "tray","windows","updates","integration","send","packaged","announcements",
+            "server","native_host","autostart","shortcuts",
+          }
+          for p in ["app/src-tauri/src/main.rs", "app/src-tauri/src/lib.rs"]:
+              if not os.path.exists(p):
+                  print("skip (missing):", p); continue
+              out = []
+              for line in open(p).read().splitlines():
+                  m = re.match(r'^(pub\s+)?mod\s+(\w+)\s*;', line.strip())
+                  if m and m.group(2) in DESKTOP_MODS:
+                      out.append("#[cfg(desktop)]")
+                  out.append(line)
+              open(p,"w").write("\n".join(out))
+              print("patched:", p)
+          PY
+
+      # ─────────────────────────────────────────────────────────────
+      # STEP 9 — Ensure app icons exist (generate if missing)
+      # ─────────────────────────────────────────────────────────────
+      - name: Ensure icons
+        run: |
+          if [ ! -f app/src-tauri/icons/icon.png ]; then
+            echo "⚠️ no icon.png — generating placeholder 1024x1024"
+            mkdir -p app/src-tauri/icons
+            python3 - <<'PY'
+            # create a solid-color 1024x1024 PNG with stdlib only
+            import struct, zlib
+            W = H = 1024
+            def chunk(t, d):
+                c = t + d
+                return struct.pack(">I", len(d)) + c + struct.pack(">I", zlib.crc32(c) & 0xffffffff)
+            raw = b"".join(b"\x00" + b"\x1a\x73\xe8\xff" * W for _ in range(H))
+            png = b"\x89PNG\r\n\x1a\n"
+            png += chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0))
+            png += chunk(b"IDAT", zlib.compress(raw, 9))
+            png += chunk(b"IEND", b"")
+            open("app/src-tauri/icons/icon.png","wb").write(png)
+            PY
           fi
+          cd app
+          npx tauri icon src-tauri/icons/icon.png || echo "icon gen skipped"
 
-      - name: Init iOS project
-        env:
-          TAURI_DIR: ${{ steps.paths.outputs.TAURI_DIR }}
+      # ─────────────────────────────────────────────────────────────
+      # STEP 10 — Build frontend (dist) so tauri.conf has something
+      # ─────────────────────────────────────────────────────────────
+      - name: Build frontend
+        working-directory: app
         run: |
-          cd "$TAURI_DIR"
-          npx tauri ios init --ci 2>&1 || npx tauri ios init 2>&1 || true
+          if [ -f package.json ] && grep -q '"build"' package.json; then
+            npm run build || echo "frontend build skipped"
+          fi
         continue-on-error: true
 
-      - name: Build iOS (unsigned debug)
-        env:
-          TAURI_DIR: ${{ steps.paths.outputs.TAURI_DIR }}
-          SRC_TAURI: ${{ steps.paths.outputs.SRC_TAURI }}
+      # ─────────────────────────────────────────────────────────────
+      # STEP 11 — Init iOS project (generates Swift + Xcode project)
+      # ─────────────────────────────────────────────────────────────
+      - name: Init iOS project
+        working-directory: app
         run: |
-          cd "$TAURI_DIR"
-          CONF_REL=$(python3 -c "import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))" "$SRC_TAURI/tauri.ios.conf.json" "$TAURI_DIR")
-          echo "using config: $CONF_REL"
-          npx tauri ios build --debug --config "$CONF_REL" 2>&1 | tee /tmp/ios-build.log
+          npx tauri ios init --ci 2>&1 || npx tauri ios init 2>&1 || true
+          echo "--- gen tree ---"
+          find src-tauri/gen -maxdepth 4 -type d 2>/dev/null | head -50 || true
+        continue-on-error: true
+
+      # ─────────────────────────────────────────────────────────────
+      # STEP 12 — Build iOS (unsigned debug)
+      # ─────────────────────────────────────────────────────────────
+      - name: Build iOS
+        working-directory: app
+        run: |
+          npx tauri ios build --debug --config src-tauri/tauri.ios.conf.json 2>&1 | tee /tmp/ios-build.log
         continue-on-error: true
 
       - name: Show build log tail on failure
         if: failure()
         run: tail -200 /tmp/ios-build.log 2>/dev/null || true
 
+      # ─────────────────────────────────────────────────────────────
+      # STEP 13 — Locate .app, package unsigned IPA
+      # ─────────────────────────────────────────────────────────────
       - name: Locate built .app
         id: locate
-        env:
-          SRC_TAURI: ${{ steps.paths.outputs.SRC_TAURI }}
         run: |
-          APP=$(find "$SRC_TAURI/gen/apple" -name "*.app" -type d 2>/dev/null | head -1)
+          APP=$(find app/src-tauri/gen/apple -name "*.app" -type d 2>/dev/null | head -1)
           echo "APP=$APP" >> "$GITHUB_OUTPUT"
-          echo "Found: $APP"
-          if [ -z "$APP" ]; then
-            echo "--- gen tree ---"
-            find "$SRC_TAURI/gen" -maxdepth 4 -type d 2>/dev/null | head -50 || true
-          fi
+          echo "found: $APP"
+          [ -z "$APP" ] && find app/src-tauri/gen -maxdepth 4 2>/dev/null | head -50 || true
         continue-on-error: true
 
-      - name: Package unsigned IPA
+      - name: Package IPA
         if: steps.locate.outputs.APP != ''
         run: |
           set -e
@@ -268,15 +284,16 @@ jobs:
           rm -rf build && mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           cd build && zip -r Prism-unsigned.ipa Payload
+          ls -la
 
-      - name: Upload IPA artifact
+      - name: Upload IPA
         if: steps.locate.outputs.APP != ''
         uses: actions/upload-artifact@v4
         with:
           name: Prism-iOS-IPA
           path: build/Prism-unsigned.ipa
 
-      - name: Upload build log (always)
+      - name: Upload build log
         if: always()
         uses: actions/upload-artifact@v4
         with:
