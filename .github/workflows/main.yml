@@ -1,4 +1,4 @@
-name: Build Unsigned iOS IPA (Python + yt-dlp + FFmpeg)
+name: Build Unsigned iOS IPA (yt-dlp via YoutubeDL-iOS)
 
 on:
   workflow_dispatch:
@@ -19,48 +19,7 @@ jobs:
       - name: Install xcodegen
         run: brew install xcodegen
 
-      # ---------- 1) Python.xcframework (3.13-b19 layout) ----------
-      - name: Fetch Python.xcframework
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p Frameworks
-
-          # Latest Python 3.13 build from beeware
-          # Releases: https://github.com/beeware/Python-Apple-support/releases
-          TAG="3.13-b19"
-          PYVER="3.13"
-          BUILD="${TAG#*-}"          # 3.13-b19 → b19
-          ASSET="Python-${PYVER}-iOS-support.${BUILD}.tar.gz"
-          URL="https://github.com/beeware/Python-Apple-support/releases/download/${TAG}/${ASSET}"
-
-          echo "⬇️  $URL"
-          curl -fL --retry 3 -o /tmp/python-ios.tar.gz "$URL"
-          tar -xzf /tmp/python-ios.tar.gz -C Frameworks
-
-          # 3.13-b19 layout: no top-level python-stdlib
-          test -d Frameworks/Python.xcframework
-          test -d Frameworks/Python.xcframework/lib/python3.13
-          test -d Frameworks/Python.xcframework/ios-arm64/Python.framework
-          test -d Frameworks/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload
-          echo "✅ Python.xcframework ready"
-
-      # ---------- 2) yt-dlp + certifi Python packages ----------
-      - name: Fetch yt-dlp Python package
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p PythonPackages
-          pip3 download yt-dlp certifi --no-deps -d /tmp/whl
-          python3 - <<'PY'
-          import zipfile, glob, os
-          for whl in glob.glob('/tmp/whl/*.whl'):
-              with zipfile.ZipFile(whl) as z:
-                  z.extractall('PythonPackages')
-          print('✅ extracted:', os.listdir('PythonPackages'))
-          PY
-
-      # ---------- 3) Swift sources ----------
+      # ---------- Swift sources ----------
       - name: Write Swift sources
         shell: bash
         run: |
@@ -69,17 +28,19 @@ jobs:
 
           cat > Sources/PrismDownloader/App.swift <<'EOF'
           import SwiftUI
+          import YoutubeDL
 
           @main
           struct PrismApp: App {
-              var body: some Scene { WindowGroup { ContentView() } }
+              @StateObject private var model = DownloadModel()
+              var body: some Scene {
+                  WindowGroup { ContentView().environmentObject(model) }
+              }
           }
 
           struct ContentView: View {
+              @EnvironmentObject var model: DownloadModel
               @State private var url: String = ""
-              @State private var status: String = "Ready."
-              @State private var progress: Double = 0
-              @State private var busy = false
 
               var body: some View {
                   VStack(spacing: 16) {
@@ -88,94 +49,65 @@ jobs:
                           .textFieldStyle(.roundedBorder)
                           .autocapitalization(.none)
                           .disableAutocorrection(true)
-                      Button("Download") { startDownload() }
-                          .buttonStyle(.borderedProminent)
-                          .disabled(busy || url.isEmpty)
-                      ProgressView(value: progress)
-                      Text(status).font(.footnote).foregroundStyle(.secondary)
+                      Button("Download") {
+                          model.download(urlString: url)
+                      }
+                      .buttonStyle(.borderedProminent)
+                      .disabled(model.busy || url.isEmpty)
+
+                      if model.busy {
+                          ProgressView()
+                      }
+                      Text(model.status).font(.footnote).foregroundStyle(.secondary)
                       Text("📁 Files → On My iPhone → Prism → PrismDownloads")
                           .font(.caption).foregroundStyle(.secondary)
                       Spacer()
                   }.padding()
               }
-
-              func startDownload() {
-                  busy = true; status = "Starting…"; progress = 0
-                  PythonBridge.shared.download(
-                      url: url,
-                      onProgress: { p in DispatchQueue.main.async { progress = p } },
-                      completion: { r in DispatchQueue.main.async { busy = false; status = r } }
-                  )
-              }
           }
           EOF
 
-          cat > Sources/PrismDownloader/PythonBridge.swift <<'EOF'
+          cat > Sources/PrismDownloader/DownloadModel.swift <<'EOF'
           import Foundation
-          import PythonKit
+          import YoutubeDL
+          import Combine
 
-          final class PythonBridge {
-              static let shared = PythonBridge()
-              private var initialized = false
+          @MainActor
+          final class DownloadModel: ObservableObject {
+              @Published var status = "Ready."
+              @Published var busy = false
 
-              func initialize() {
-                  guard !initialized else { return }
-                  initialized = true
+              private let ydl = YoutubeDL()
 
-                  // PYTHONHOME → app bundle root (contains lib/python3.13/)
-                  let root = Bundle.main.bundlePath
-                  setenv("PYTHONHOME", root, 1)
-
-                  // PYTHONPATH → stdlib + C-extensions + yt-dlp packages
-                  let stdlib = "\(root)/lib/python3.13"
-                  let dynload = "\(stdlib)/lib-dynload"
-                  let packages = Bundle.main.path(forResource: "PythonPackages", ofType: nil) ?? ""
-                  setenv("PYTHONPATH", "\(stdlib):\(dynload):\(packages)", 1)
-
-                  print("✅ Python env configured — PythonKit auto-initializes on first import")
+              init() {
+                  let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                      .appendingPathComponent("PrismDownloads", isDirectory: true)
+                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+                  ydl.downloadsDirectory = dir
               }
 
-              func download(url: String,
-                            onProgress: @escaping (Double) -> Void,
-                            completion: @escaping (String) -> Void) {
-                  initialize()
-                  DispatchQueue.global(qos: .userInitiated).async {
+              func download(urlString: String) {
+                  guard let url = URL(string: urlString) else {
+                      status = "❌ Invalid URL"
+                      return
+                  }
+                  busy = true
+                  status = "Starting…"
+
+                  Task {
                       do {
-                          let yt = Python.import("yt_dlp")
-
-                          let outtmpl = PythonObject("\(self.documentsDir())/%(title)s.%(ext)s")
-
-                          let opts: PythonObject = [
-                              "format": "bestvideo+bestaudio/best",
-                              "outtmpl": outtmpl,
-                              "merge_output_format": "mp4",
-                              "no_playlist": true,
-                              "quiet": true,
-                          ]
-
-                          let hook: PythonObject = PythonObject { d in
-                              if let pct = d["_percent"] { onProgress(pct.double ?? 0) }
-                          }
-                          opts["progress_hooks"] = PythonObject([hook])
-
-                          try yt.YoutubeDL(opts).download(PythonObject([url]))
-                          completion("✅ Saved to Files → Prism")
+                          let out = try await ydl.download(url: url)
+                          status = "✅ Saved: \(out.lastPathComponent)"
                       } catch {
-                          completion("❌ \(error)")
+                          status = "❌ \(error.localizedDescription)"
                       }
+                      busy = false
                   }
               }
-
-              private func documentsDir() -> String {
-                  let d = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                  let path = d.appendingPathComponent("PrismDownloads").path
-                  try? FileManager.default.createDirectory(atPath: path, withIntermediateDirectories: true)
-                  return path
-              }
           }
           EOF
 
-      # ---------- 4) project.yml + Info.plist ----------
+      # ---------- project.yml + Info.plist ----------
       - name: Write project.yml
         shell: bash
         run: |
@@ -194,37 +126,18 @@ jobs:
               platform: iOS
               sources:
                 - Sources/PrismDownloader
-              resources:
-                - path: PythonPackages
-                  type: folder
               dependencies:
-                - framework: Frameworks/Python.xcframework
-                  embed: true
-                - package: PythonKit
-                  product: PythonKit
-                - package: FFmpeg-iOS
-                  product: FFmpeg-iOS
+                - package: YoutubeDL-iOS
+                  product: YoutubeDL
               settings:
                 PRODUCT_BUNDLE_IDENTIFIER: com.prism.downloader
                 INFOPLIST_FILE: Info.plist
                 CODE_SIGNING_ALLOWED: "NO"
                 CODE_SIGNING_REQUIRED: "NO"
-              postBuildScripts:
-                - name: Copy Python stdlib into app bundle
-                  script: |
-                    set -e
-                    APP="$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH"
-                    mkdir -p "$APP/lib/python3.13"
-                    cp -R "$SRCROOT/Frameworks/Python.xcframework/lib/python3.13/" "$APP/lib/python3.13/"
-                    cp -R "$SRCROOT/Frameworks/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload/" "$APP/lib/python3.13/lib-dynload/"
-                    echo "✅ stdlib copied to $APP/lib/python3.13"
           packages:
-            PythonKit:
-              url: https://github.com/pvieito/PythonKit
-              from: 0.4.0
-            FFmpeg-iOS:
-              url: https://github.com/kewlbear/FFmpeg-iOS
-              from: 0.0.4
+            YoutubeDL-iOS:
+              url: https://github.com/kewlbear/YoutubeDL-iOS
+              from: 0.0.2
           EOF
 
           cat > Info.plist <<'EOF'
@@ -242,11 +155,9 @@ jobs:
           </dict></plist>
           EOF
 
-      # ---------- 5) Generate Xcode project ----------
       - name: Generate Xcode project
         run: xcodegen generate
 
-      # ---------- 6) Build unsigned archive ----------
       - name: Build unsigned archive
         shell: bash
         run: |
@@ -261,7 +172,6 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      # ---------- 7) Package unsigned IPA ----------
       - name: Package unsigned IPA
         shell: bash
         run: |
