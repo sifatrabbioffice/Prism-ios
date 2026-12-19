@@ -1,4 +1,4 @@
-name: Build Unsigned iOS IPA (yt-dlp via YoutubeDL-iOS)
+name: Build Unsigned iOS IPA (Python + yt-dlp + FFmpeg)
 
 on:
   workflow_dispatch:
@@ -19,7 +19,45 @@ jobs:
       - name: Install xcodegen
         run: brew install xcodegen
 
-      # ---------- Swift sources ----------
+      # ---------- 1) Python.xcframework (3.13-b19 layout) ----------
+      - name: Fetch Python.xcframework
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p Frameworks
+
+          TAG="3.13-b19"
+          PYVER="3.13"
+          BUILD="${TAG#*-}"
+          ASSET="Python-${PYVER}-iOS-support.${BUILD}.tar.gz"
+          URL="https://github.com/beeware/Python-Apple-support/releases/download/${TAG}/${ASSET}"
+
+          echo "⬇️  $URL"
+          curl -fL --retry 3 -o /tmp/python-ios.tar.gz "$URL"
+          tar -xzf /tmp/python-ios.tar.gz -C Frameworks
+
+          test -d Frameworks/Python.xcframework
+          test -d Frameworks/Python.xcframework/lib/python3.13
+          test -d Frameworks/Python.xcframework/ios-arm64/Python.framework
+          test -d Frameworks/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload
+          echo "✅ Python.xcframework ready"
+
+      # ---------- 2) yt-dlp + certifi Python packages ----------
+      - name: Fetch yt-dlp Python package
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p PythonPackages
+          pip3 download yt-dlp certifi --no-deps -d /tmp/whl
+          python3 - <<'PY'
+          import zipfile, glob, os
+          for whl in glob.glob('/tmp/whl/*.whl'):
+              with zipfile.ZipFile(whl) as z:
+                  z.extractall('PythonPackages')
+          print('✅ extracted:', os.listdir('PythonPackages'))
+          PY
+
+      # ---------- 3) Swift sources (path-fixed) ----------
       - name: Write Swift sources
         shell: bash
         run: |
@@ -28,7 +66,7 @@ jobs:
 
           cat > Sources/PrismDownloader/App.swift <<'EOF'
           import SwiftUI
-          import YoutubeDL
+          import PythonKit
 
           @main
           struct PrismApp: App {
@@ -69,7 +107,7 @@ jobs:
 
           cat > Sources/PrismDownloader/DownloadModel.swift <<'EOF'
           import Foundation
-          import YoutubeDL
+          import PythonKit
           import Combine
 
           @MainActor
@@ -77,13 +115,40 @@ jobs:
               @Published var status = "Ready."
               @Published var busy = false
 
-              private let ydl = YoutubeDL()
+              private var ytDlp: PythonObject?
 
               init() {
-                  let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
-                      .appendingPathComponent("PrismDownloads", isDirectory: true)
-                  try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-                  ydl.downloadsDirectory = dir
+                  setupPaths()
+              }
+
+              // 关键：显式设置所有路径，避免 Bad file descriptor
+              private func setupPaths() {
+                  guard let documentsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                      status = "❌ Cannot access Documents directory"
+                      return
+                  }
+
+                  // PYTHONHOME → app bundle root (contains lib/python3.13/)
+                  let root = Bundle.main.bundlePath
+                  setenv("PYTHONHOME", root, 1)
+
+                  // PYTHONPATH → stdlib + C-extensions + yt-dlp packages
+                  let stdlib = "\(root)/lib/python3.13"
+                  let dynload = "\(stdlib)/lib-dynload"
+                  let packages = Bundle.main.path(forResource: "PythonPackages", ofType: nil) ?? ""
+                  setenv("PYTHONPATH", "\(stdlib):\(dynload):\(packages)", 1)
+
+                  // 创建下载目录和临时目录
+                  let downloadDir = documentsDir.appendingPathComponent("PrismDownloads", isDirectory: true)
+                  try? FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
+
+                  let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("yt-dlp", isDirectory: true)
+                  try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
+
+                  // TMPDIR 指向 App 沙盒内的有效路径
+                  setenv("TMPDIR", tempDir.path, 1)
+
+                  print("✅ Paths configured: PYTHONHOME=\(root) | Downloads=\(downloadDir.path)")
               }
 
               func download(urlString: String) {
@@ -96,8 +161,37 @@ jobs:
 
                   Task {
                       do {
-                          let out = try await ydl.download(url: url)
-                          status = "✅ Saved: \(out.lastPathComponent)"
+                          // 延迟加载 yt_dlp 模块（首次调用会初始化 Python）
+                          if ytDlp == nil {
+                              let yt = Python.import("yt_dlp")
+                              ytDlp = yt
+                          }
+
+                          guard let yt = ytDlp else {
+                              status = "❌ yt-dlp not available"
+                              busy = false
+                              return
+                          }
+
+                          let downloadsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                              .appendingPathComponent("PrismDownloads", isDirectory: true)
+
+                          // 显式指定输出路径，避免 yt-dlp 使用无效的默认路径
+                          let outtmpl = PythonObject("\(downloadsDir.path)/%(title)s.%(ext)s")
+
+                          let opts: PythonObject = [
+                              "format": "bestvideo+bestaudio/best",
+                              "outtmpl": outtmpl,
+                              "merge_output_format": "mp4",
+                              "no_playlist": true,
+                              "quiet": true,
+                              "no_warnings": true,
+                              // 路径相关：确保 yt-dlp 使用沙盒内的路径
+                              "paths": PythonObject(["home": downloadsDir.path, "temp": FileManager.default.temporaryDirectory.path]),
+                          ]
+
+                          try yt.YoutubeDL(opts).download(PythonObject([urlString]))
+                          status = "✅ Saved to Files → Prism → PrismDownloads"
                       } catch {
                           status = "❌ \(error.localizedDescription)"
                       }
@@ -107,7 +201,7 @@ jobs:
           }
           EOF
 
-      # ---------- project.yml + Info.plist ----------
+      # ---------- 4) project.yml + Info.plist ----------
       - name: Write project.yml
         shell: bash
         run: |
@@ -126,18 +220,32 @@ jobs:
               platform: iOS
               sources:
                 - Sources/PrismDownloader
+              resources:
+                - path: PythonPackages
+                  type: folder
               dependencies:
-                - package: YoutubeDL-iOS
-                  product: YoutubeDL
+                - framework: Frameworks/Python.xcframework
+                  embed: true
+                - package: PythonKit
+                  product: PythonKit
               settings:
                 PRODUCT_BUNDLE_IDENTIFIER: com.prism.downloader
                 INFOPLIST_FILE: Info.plist
                 CODE_SIGNING_ALLOWED: "NO"
                 CODE_SIGNING_REQUIRED: "NO"
+              postBuildScripts:
+                - name: Copy Python stdlib into app bundle
+                  script: |
+                    set -e
+                    APP="$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH"
+                    mkdir -p "$APP/lib/python3.13"
+                    cp -R "$SRCROOT/Frameworks/Python.xcframework/lib/python3.13/" "$APP/lib/python3.13/"
+                    cp -R "$SRCROOT/Frameworks/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload/" "$APP/lib/python3.13/lib-dynload/"
+                    echo "✅ stdlib copied to $APP/lib/python3.13"
           packages:
-            YoutubeDL-iOS:
-              url: https://github.com/kewlbear/YoutubeDL-iOS
-              from: 0.0.2
+            PythonKit:
+              url: https://github.com/pvieito/PythonKit
+              from: 0.4.0
           EOF
 
           cat > Info.plist <<'EOF'
@@ -155,9 +263,11 @@ jobs:
           </dict></plist>
           EOF
 
+      # ---------- 5) Generate Xcode project ----------
       - name: Generate Xcode project
         run: xcodegen generate
 
+      # ---------- 6) Build unsigned archive ----------
       - name: Build unsigned archive
         shell: bash
         run: |
@@ -172,6 +282,7 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
+      # ---------- 7) Package unsigned IPA ----------
       - name: Package unsigned IPA
         shell: bash
         run: |
