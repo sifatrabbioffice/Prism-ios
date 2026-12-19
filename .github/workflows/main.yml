@@ -1,95 +1,24 @@
-name: Build All — Windows (WebView2) + iOS IPA + Chrome Extension
+name: Build Unsigned iOS IPA (Prism Downloader)
 
 on:
-  workflow_dispatch:
-    inputs:
-      build_windows:
-        description: 'Build Windows installer (WebView2)'
-        type: boolean
-        default: true
-      build_ios:
-        description: 'Build unsigned iOS IPA'
-        type: boolean
-        default: true
-      build_extension:
-        description: 'Build Chrome extension'
-        type: boolean
-        default: true
+  workflow_dispatch:        # Manual trigger from Actions tab
   push:
     tags:
-      - 'v*'
+      - 'v*'                # Auto-trigger on version tags
 
 concurrency:
-  group: build-all-${{ github.ref }}
+  group: build-ios-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
-  # ============================================================
-  # 1) WINDOWS — Tauri uses WebView2 (Edge) natively.
-  #    Pre-installed on Win10/11; installer can also bundle it.
-  # ============================================================
-  build-windows:
-    if: github.event.inputs.build_windows != 'false'
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: app/package-lock.json
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: x86_64-pc-windows-msvc
-
-      - name: Cache Rust target
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: app/src-tauri -> target
-
-      - name: Install frontend deps
-        shell: bash
-        run: npm ci --prefix app
-
-      - name: Build Windows (Tauri + WebView2)
-        shell: bash
-        run: |
-          set -euo pipefail
-          cd app
-          npx tauri build --target x86_64-pc-windows-msvc
-
-      - name: Collect Windows artifacts
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p dist/windows
-          BASE="app/src-tauri/target/x86_64-pc-windows-msvc/release/bundle"
-          find "$BASE" \( -name '*.msi' -o -name '*.exe' \) -exec cp {} dist/windows/ \;
-          ls -lh dist/windows/
-
-      - name: Upload Windows artifacts
-        uses: actions/upload-artifact@v4
-        with:
-          name: prism-windows
-          path: dist/windows/*
-          retention-days: 14
-
-  # ============================================================
-  # 2) iOS — Unsigned IPA for real iPhone (aarch64)
-  #    Install with TrollStore / Sideloadly / AltStore / SideStore
-  # ============================================================
-  build-ios:
-    if: github.event.inputs.build_ios != 'false'
+  build-ios-unsigned:
     runs-on: macos-15
     steps:
-      - name: Checkout
+      # ---------- 1. Get source ----------
+      - name: Checkout repository
         uses: actions/checkout@v4
 
+      # ---------- 2. Node + Rust toolchains ----------
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -100,32 +29,41 @@ jobs:
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios
+          targets: aarch64-apple-ios   # Real iPhone (device arch)
 
       - name: Cache Rust target
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri -> target
 
+      # ---------- 3. iOS build tools ----------
       - name: Install CocoaPods
         shell: bash
         run: |
           set -euo pipefail
-          command -v pod >/dev/null 2>&1 || brew install cocoapods
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
+          fi
           pod --version
 
-      - name: Install frontend deps
+      # ---------- 4. Frontend deps ----------
+      - name: Install frontend dependencies
         shell: bash
         run: npm ci --prefix app
 
+      # ---------- 5. Sanity check Tauri CLI ----------
       - name: Verify Tauri CLI supports --no-sign
         shell: bash
         run: |
           set -euo pipefail
-          npx tauri ios build --help | grep -q -- "--no-sign" \
-            || { echo "❌ Tauri CLI too old — upgrade @tauri-apps/cli"; exit 1; }
+          if ! npx tauri ios build --help | grep -q -- "--no-sign"; then
+            echo "❌ Installed Tauri CLI does not support 'ios build --no-sign'."
+            echo "   Upgrade @tauri-apps/cli to >= 2.x"
+            exit 1
+          fi
 
-      - name: Init iOS project
+      # ---------- 6. Generate iOS Xcode project ----------
+      - name: Initialize iOS project
         shell: bash
         run: |
           set -euo pipefail
@@ -133,134 +71,73 @@ jobs:
           cd app
           npx tauri ios init --ci
 
-      - name: Build unsigned IPA
+      # ---------- 7. Patch Info.plist so downloads are visible in Files app ----------
+      - name: Patch Info.plist for Files app access
+        shell: bash
+        run: |
+          set -euo pipefail
+          PLIST="$(find app/src-tauri/gen/apple -name Info.plist | head -1)"
+          if [ -z "$PLIST" ] || [ ! -f "$PLIST" ]; then
+            echo "⚠️ Info.plist not found — skipping patch"
+            exit 0
+          fi
+          echo "Patching: $PLIST"
+
+          PB=/usr/libexec/PlistBuddy
+
+          # Show downloaded files in Files app
+          $PB -c "Add :UIFileSharingEnabled bool true" "$PLIST" 2>/dev/null \
+            || $PB -c "Set :UIFileSharingEnabled true" "$PLIST"
+
+          $PB -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST" 2>/dev/null \
+            || $PB -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
+
+          # Allow HTTP (non-HTTPS) media URLs — needed for some servers
+          $PB -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
+          $PB -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" 2>/dev/null || true
+
+          echo "✅ Info.plist patched:"
+          $PB -c "Print :UIFileSharingEnabled" "$PLIST"
+          $PB -c "Print :LSSupportsOpeningDocumentsInPlace" "$PLIST"
+
+      # ---------- 8. Build unsigned IPA ----------
+      - name: Build unsigned iOS IPA
         shell: bash
         run: |
           set -euo pipefail
           cd app
           npx tauri ios build --no-sign --target aarch64
 
-      - name: Collect IPA
+      # ---------- 9. Collect IPA ----------
+      - name: Collect unsigned IPA
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist/ios
-          IPA="$(find app/src-tauri/gen/apple/build -name '*.ipa' | head -1)"
-          [ -z "$IPA" ] && { echo "❌ No IPA produced"; exit 1; }
-          cp "$IPA" dist/ios/Prism-Unsigned.ipa
+          IPA_PATH="$(find app/src-tauri/gen/apple/build -name '*.ipa' | head -1)"
+          if [ -z "$IPA_PATH" ]; then
+            echo "❌ No IPA found under gen/apple/build"
+            echo "--- listing build dir ---"
+            find app/src-tauri/gen/apple/build -maxdepth 4 -type f || true
+            exit 1
+          fi
+          cp "$IPA_PATH" dist/ios/Prism-Unsigned.ipa
           ls -lh dist/ios/
 
-      - name: Upload IPA
+      # ---------- 10. Upload IPA as artifact ----------
+      - name: Upload unsigned IPA as artifact
         uses: actions/upload-artifact@v4
         with:
           name: prism-ios-unsigned-ipa
           path: dist/ios/Prism-Unsigned.ipa
           retention-days: 14
 
-  # ============================================================
-  # 3) Chrome Extension — works in every Chrome on every PC
-  #    Auto-detects folder: extension/, chrome-extension/,
-  #    browser-extension/, app/extension/, src/extension/
-  # ============================================================
-  build-extension:
-    if: github.event.inputs.build_extension != 'false'
-    runs-on: ubuntu-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v4
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-
-      - name: Build Chrome extension
-        shell: bash
-        run: |
-          set -euo pipefail
-          EXT=""
-          for c in extension chrome-extension browser-extension \
-                   app/extension app/chrome-extension src/extension; do
-            if [ -f "$c/manifest.json" ]; then
-              EXT="$c"
-              echo "✅ Found extension: $EXT"
-              break
-            fi
-          done
-
-          mkdir -p dist
-
-          if [ -z "$EXT" ]; then
-            echo "⚠️ No extension folder found — creating placeholder"
-            mkdir -p dist/chrome-extension
-            cat > dist/chrome-extension/manifest.json <<'EOF'
-          {
-            "manifest_version": 3,
-            "name": "Prism Download Manager",
-            "version": "0.0.1",
-            "description": "Placeholder. Add extension/ folder with manifest.json to replace."
-          }
-          EOF
-            (cd dist && zip -r prism-chrome-extension.zip chrome-extension)
-            ls -lh dist/
-            exit 0
-          fi
-
-          if [ -f "$EXT/package.json" ]; then
-            echo "Building extension..."
-            (cd "$EXT" && npm ci --silent && npm run build --silent) \
-              || echo "⚠️ Build had issues, using source"
-          fi
-
-          mkdir -p dist/chrome-extension
-          if [ -d "$EXT/dist" ] && [ -f "$EXT/dist/manifest.json" ]; then
-            cp -R "$EXT/dist"/. dist/chrome-extension/
-          else
-            cp -R "$EXT"/. dist/chrome-extension/
-          fi
-
-          (cd dist && zip -r prism-chrome-extension.zip chrome-extension)
-          ls -lh dist/
-
-      - name: Upload extension
-        uses: actions/upload-artifact@v4
-        with:
-          name: prism-chrome-extension
-          path: dist/prism-chrome-extension.zip
-          retention-days: 14
-
-  # ============================================================
-  # 4) Release — attach all artifacts to GitHub Release on tag
-  # ============================================================
-  release:
-    needs: [build-windows, build-ios, build-extension]
-    if: |
-      always() &&
-      startsWith(github.ref, 'refs/tags/v')
-    runs-on: ubuntu-latest
-    permissions:
-      contents: write
-    steps:
-      - name: Download all artifacts
-        uses: actions/download-artifact@v4
-        with:
-          path: artifacts
-
-      - name: Flatten & rename
-        shell: bash
-        run: |
-          set -euo pipefail
-          mkdir -p release
-          find artifacts -name '*.ipa' -exec cp {} release/Prism-iOS-Unsigned.ipa \;
-          find artifacts -name '*.msi' -exec cp {} release/ \;
-          find artifacts -name '*.exe' -exec cp {} release/ \;
-          find artifacts -name '*chrome-extension*.zip' -exec cp {} release/ \;
-          ls -lh release/
-
-      - name: Create Release
+      # ---------- 11. Attach to GitHub Release when a tag is pushed ----------
+      - name: Attach IPA to Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: release/*
+          files: dist/ios/Prism-Unsigned.ipa
           generate_release_notes: true
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
