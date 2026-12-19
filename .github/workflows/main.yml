@@ -19,7 +19,7 @@ jobs:
       - name: Install xcodegen
         run: brew install xcodegen
 
-      # ---------- 1) Python.xcframework (3.13-b19 layout) ----------
+      # ---------- 1) Python.xcframework (3.13-b19) ----------
       - name: Fetch Python.xcframework
         shell: bash
         run: |
@@ -57,7 +57,7 @@ jobs:
           print('✅ extracted:', os.listdir('PythonPackages'))
           PY
 
-      # ---------- 3) Swift sources (path-fixed) ----------
+      # ---------- 3) Swift sources ----------
       - name: Write Swift sources
         shell: bash
         run: |
@@ -66,7 +66,6 @@ jobs:
 
           cat > Sources/PrismDownloader/App.swift <<'EOF'
           import SwiftUI
-          import PythonKit
 
           @main
           struct PrismApp: App {
@@ -121,38 +120,46 @@ jobs:
                   setupPaths()
               }
 
-              // 关键：显式设置所有路径，避免 Bad file descriptor
+              // 显式设置所有路径，避免 /(null) Bad file descriptor
               private func setupPaths() {
                   guard let documentsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
                       status = "❌ Cannot access Documents directory"
                       return
                   }
 
-                  // PYTHONHOME → app bundle root (contains lib/python3.13/)
                   let root = Bundle.main.bundlePath
                   setenv("PYTHONHOME", root, 1)
 
-                  // PYTHONPATH → stdlib + C-extensions + yt-dlp packages
                   let stdlib = "\(root)/lib/python3.13"
                   let dynload = "\(stdlib)/lib-dynload"
                   let packages = Bundle.main.path(forResource: "PythonPackages", ofType: nil) ?? ""
                   setenv("PYTHONPATH", "\(stdlib):\(dynload):\(packages)", 1)
 
-                  // 创建下载目录和临时目录
-                  let downloadDir = documentsDir.appendingPathComponent("PrismDownloads", isDirectory: true)
-                  try? FileManager.default.createDirectory(at: downloadDir, withIntermediateDirectories: true)
-
+                  // TMPDIR → app sandbox temp
                   let tempDir = FileManager.default.temporaryDirectory.appendingPathComponent("yt-dlp", isDirectory: true)
                   try? FileManager.default.createDirectory(at: tempDir, withIntermediateDirectories: true)
-
-                  // TMPDIR 指向 App 沙盒内的有效路径
                   setenv("TMPDIR", tempDir.path, 1)
 
-                  print("✅ Paths configured: PYTHONHOME=\(root) | Downloads=\(downloadDir.path)")
+                  // HOME → app sandbox Documents (yt-dlp writes cache/config there)
+                  setenv("HOME", documentsDir.path, 1)
+
+                  // XDG dirs (avoid /(null) when yt-dlp looks for cache/config)
+                  let xdgCache = documentsDir.appendingPathComponent(".cache")
+                  let xdgConfig = documentsDir.appendingPathComponent(".config")
+                  try? FileManager.default.createDirectory(at: xdgCache, withIntermediateDirectories: true)
+                  try? FileManager.default.createDirectory(at: xdgConfig, withIntermediateDirectories: true)
+                  setenv("XDG_CACHE_HOME", xdgCache.path, 1)
+                  setenv("XDG_CONFIG_HOME", xdgConfig.path, 1)
+
+                  // download dir
+                  let dlDir = documentsDir.appendingPathComponent("PrismDownloads", isDirectory: true)
+                  try? FileManager.default.createDirectory(at: dlDir, withIntermediateDirectories: true)
+
+                  print("✅ Paths → HOME=\(documentsDir.path), TMPDIR=\(tempDir.path), DL=\(dlDir.path)")
               }
 
               func download(urlString: String) {
-                  guard let url = URL(string: urlString) else {
+                  guard let url = URL(string: urlString), !urlString.isEmpty else {
                       status = "❌ Invalid URL"
                       return
                   }
@@ -161,23 +168,21 @@ jobs:
 
                   Task {
                       do {
-                          // 延迟加载 yt_dlp 模块（首次调用会初始化 Python）
                           if ytDlp == nil {
-                              let yt = Python.import("yt_dlp")
-                              ytDlp = yt
+                              ytDlp = Python.import("yt_dlp")
                           }
-
                           guard let yt = ytDlp else {
                               status = "❌ yt-dlp not available"
                               busy = false
                               return
                           }
 
-                          let downloadsDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
+                          let dlDir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
                               .appendingPathComponent("PrismDownloads", isDirectory: true)
+                          let tempDir = FileManager.default.temporaryDirectory
+                              .appendingPathComponent("yt-dlp", isDirectory: true)
 
-                          // 显式指定输出路径，避免 yt-dlp 使用无效的默认路径
-                          let outtmpl = PythonObject("\(downloadsDir.path)/%(title)s.%(ext)s")
+                          let outtmpl = PythonObject("\(dlDir.path)/%(title)s.%(ext)s")
 
                           let opts: PythonObject = [
                               "format": "bestvideo+bestaudio/best",
@@ -186,8 +191,10 @@ jobs:
                               "no_playlist": true,
                               "quiet": true,
                               "no_warnings": true,
-                              // 路径相关：确保 yt-dlp 使用沙盒内的路径
-                              "paths": PythonObject(["home": downloadsDir.path, "temp": FileManager.default.temporaryDirectory.path]),
+                              "paths": PythonObject([
+                                  "home": dlDir.path,
+                                  "temp": tempDir.path
+                              ]),
                           ]
 
                           try yt.YoutubeDL(opts).download(PythonObject([urlString]))
@@ -201,7 +208,7 @@ jobs:
           }
           EOF
 
-      # ---------- 4) project.yml + Info.plist ----------
+      # ---------- 4) project.yml (NO 'resources' key — use postBuildScript) ----------
       - name: Write project.yml
         shell: bash
         run: |
@@ -220,9 +227,6 @@ jobs:
               platform: iOS
               sources:
                 - Sources/PrismDownloader
-              resources:
-                - path: PythonPackages
-                  type: folder
               dependencies:
                 - framework: Frameworks/Python.xcframework
                   embed: true
@@ -234,14 +238,25 @@ jobs:
                 CODE_SIGNING_ALLOWED: "NO"
                 CODE_SIGNING_REQUIRED: "NO"
               postBuildScripts:
-                - name: Copy Python stdlib into app bundle
+                - name: Copy Python resources into app bundle
                   script: |
                     set -e
                     APP="$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH"
+                    echo "→ App bundle: $APP"
+
+                    # 1. python stdlib
                     mkdir -p "$APP/lib/python3.13"
                     cp -R "$SRCROOT/Frameworks/Python.xcframework/lib/python3.13/" "$APP/lib/python3.13/"
                     cp -R "$SRCROOT/Frameworks/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload/" "$APP/lib/python3.13/lib-dynload/"
-                    echo "✅ stdlib copied to $APP/lib/python3.13"
+
+                    # 2. yt-dlp + certifi Python packages
+                    rm -rf "$APP/PythonPackages"
+                    cp -R "$SRCROOT/PythonPackages" "$APP/PythonPackages"
+
+                    # verify
+                    test -f "$APP/PythonPackages/yt_dlp/__init__.py"
+                    test -f "$APP/lib/python3.13/os.py"
+                    echo "✅ Resources copied to app bundle"
           packages:
             PythonKit:
               url: https://github.com/pvieito/PythonKit
@@ -256,10 +271,15 @@ jobs:
             <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
             <key>CFBundleVersion</key><string>1</string>
             <key>CFBundleShortVersionString</key><string>1.0</string>
+            <key>CFBundleExecutable</key><string>$(EXECUTABLE_NAME)</string>
             <key>UIFileSharingEnabled</key><true/>
             <key>LSSupportsOpeningDocumentsInPlace</key><true/>
             <key>NSAppTransportSecurity</key>
             <dict><key>NSAllowsArbitraryLoads</key><true/></dict>
+            <key>UISupportedInterfaceOrientations</key>
+            <array>
+              <string>UIInterfaceOrientationPortrait</string>
+            </array>
           </dict></plist>
           EOF
 
@@ -282,7 +302,20 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      # ---------- 7) Package unsigned IPA ----------
+      # ---------- 7) Verify resources inside .app (debug) ----------
+      - name: Verify app bundle contents
+        shell: bash
+        run: |
+          set -euo pipefail
+          APP="build/Prism.xcarchive/Products/Applications/PrismDownloader.app"
+          echo "--- App bundle root ---"
+          ls -la "$APP" | head -30
+          echo "--- Python stdlib ---"
+          ls "$APP/lib/python3.13" | head -10 || echo "❌ MISSING lib/python3.13"
+          echo "--- PythonPackages ---"
+          ls "$APP/PythonPackages" | head -10 || echo "❌ MISSING PythonPackages"
+
+      # ---------- 8) Package unsigned IPA ----------
       - name: Package unsigned IPA
         shell: bash
         run: |
