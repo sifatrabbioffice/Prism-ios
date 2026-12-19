@@ -1,10 +1,10 @@
-name: Build Unsigned iOS IPA (Prism Downloader)
+name: Build Unsigned iOS IPA (Prism Video + Direct)
 
 on:
-  workflow_dispatch:        # Manual trigger from Actions tab
+  workflow_dispatch:
   push:
     tags:
-      - 'v*'                # Auto-trigger on version tags
+      - 'v*'
 
 concurrency:
   group: build-ios-${{ github.ref }}
@@ -14,126 +14,356 @@ jobs:
   build-ios-unsigned:
     runs-on: macos-15
     steps:
-      # ---------- 1. Get source ----------
-      - name: Checkout repository
-        uses: actions/checkout@v4
+      - uses: actions/checkout@v4
 
-      # ---------- 2. Node + Rust toolchains ----------
-      - name: Setup Node.js
-        uses: actions/setup-node@v4
+      - uses: actions/setup-node@v4
         with:
           node-version: 22
           cache: npm
           cache-dependency-path: app/package-lock.json
 
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios   # Real iPhone (device arch)
+          targets: aarch64-apple-ios
 
-      - name: Cache Rust target
-        uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@v2
         with:
           workspaces: app/src-tauri -> target
 
-      # ---------- 3. iOS build tools ----------
       - name: Install CocoaPods
         shell: bash
         run: |
           set -euo pipefail
-          if ! command -v pod >/dev/null 2>&1; then
-            brew install cocoapods
-          fi
+          command -v pod >/dev/null 2>&1 || brew install cocoapods
           pod --version
 
-      # ---------- 4. Frontend deps ----------
       - name: Install frontend dependencies
         shell: bash
         run: npm ci --prefix app
 
-      # ---------- 5. Sanity check Tauri CLI ----------
-      - name: Verify Tauri CLI supports --no-sign
+      # ============================================================
+      # WRITE RUST BACKEND — Prism prism-video + direct fallback
+      # ============================================================
+      - name: Write Rust backend
         shell: bash
         run: |
           set -euo pipefail
-          if ! npx tauri ios build --help | grep -q -- "--no-sign"; then
-            echo "❌ Installed Tauri CLI does not support 'ios build --no-sign'."
-            echo "   Upgrade @tauri-apps/cli to >= 2.x"
-            exit 1
-          fi
+          mkdir -p app/src-tauri/src
 
-      # ---------- 6. Generate iOS Xcode project ----------
-      - name: Initialize iOS project
+          # ---- Cargo.toml ----
+          cat > app/src-tauri/Cargo.toml << 'EOF'
+          [package]
+          name = "app"
+          version = "0.1.0"
+          edition = "2021"
+
+          [lib]
+          name = "app_lib"
+          crate-type = ["staticlib", "cdylib", "rlib"]
+
+          [build-dependencies]
+          tauri-build = { version = "2", features = [] }
+
+          [dependencies]
+          tauri = { version = "2", features = [] }
+          serde = { version = "1", features = ["derive"] }
+          serde_json = "1"
+          reqwest = { version = "0.12", features = ["stream", "rustls-tls"], default-features = false }
+          tokio = { version = "1", features = ["full"] }
+          futures-util = "0.3"
+          dirs = "5"
+          # ---- Prism video system (extracted from crates/prism-video) ----
+          prism-video = { git = "https://github.com/FortoGraphy/prism-download-manager", tag = "v1.3.3" }
+          tokio-util = "0.7"
+
+          [features]
+          custom-protocol = ["tauri/custom-protocol"]
+          EOF
+
+          cat > app/src-tauri/build.rs << 'EOF'
+          fn main() { tauri_build::build() }
+          EOF
+
+          cat > app/src-tauri/src/main.rs << 'EOF'
+          #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+          fn main() { app_lib::run(); }
+          EOF
+
+          # ---- download.rs (direct + Prism video) ----
+          cat > app/src-tauri/src/download.rs << 'EOF'
+          use std::path::PathBuf;
+          use futures_util::StreamExt;
+          use tokio::io::AsyncWriteExt;
+          use tauri::{command, Emitter};
+
+          fn downloads_dir() -> Result<PathBuf, String> {
+              let dir = dirs::document_dir()
+                  .ok_or_else(|| "No Documents dir".to_string())?
+                  .join("PrismDownloads");
+              std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+              Ok(dir)
+          }
+
+          fn filename_from_url(url: &str) -> String {
+              url.split('?').next().unwrap_or("download")
+                  .rsplit('/').next().filter(|s| !s.is_empty())
+                  .unwrap_or("file.bin").to_string()
+          }
+
+          // ---------- Direct URL download (any server) ----------
+          #[command]
+          pub async fn download_url(app: tauri::AppHandle, url: String) -> Result<String, String> {
+              let dir = downloads_dir()?;
+              let fname = filename_from_url(&url);
+              let dest = dir.join(&fname);
+
+              let client = reqwest::Client::builder()
+                  .user_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X)")
+                  .build().map_err(|e| e.to_string())?;
+
+              let resp = client.get(&url).send().await.map_err(|e| e.to_string())?;
+              if !resp.status().is_success() { return Err(format!("HTTP {}", resp.status())); }
+
+              let total = resp.content_length().unwrap_or(0);
+              let mut file = tokio::fs::File::create(&dest).await.map_err(|e| e.to_string())?;
+              let mut stream = resp.bytes_stream();
+              let mut downloaded: u64 = 0;
+              let mut last_emit: u64 = 0;
+
+              while let Some(chunk) = stream.next().await {
+                  let chunk = chunk.map_err(|e| e.to_string())?;
+                  file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+                  downloaded += chunk.len() as u64;
+                  if downloaded - last_emit > 200_000 || (total > 0 && downloaded == total) {
+                      last_emit = downloaded;
+                      let _ = app.emit("download://progress", serde_json::json!({
+                          "filename": fname, "bytes": downloaded, "total": total
+                      }));
+                  }
+              }
+              file.flush().await.map_err(|e| e.to_string())?;
+              Ok(dest.to_string_lossy().to_string())
+          }
+
+          // ---------- Prism VideoService (yt-dlp + ffmpeg) ----------
+          #[command]
+          pub async fn video_download(app: tauri::AppHandle, url: String) -> Result<String, String> {
+              use prism_video::{
+                  VideoService, VideoOptions, RequestContext, YtDlpJob,
+                  CancellationToken,
+              };
+              use tokio::sync::mpsc::unbounded_channel;
+
+              let dir = downloads_dir()?;
+              let tools_dir = dir.join("tools");
+
+              // Prism-এর VideoService — এটাই Prism app-এ video download engine
+              let svc = VideoService::new(tools_dir.clone(), VideoOptions::default());
+
+              // ট্রাই: managed yt-dlp/ffmpeg install (iPhone-এ সাধারণত fail করবে)
+              let _ = svc.ensure_tools(|_p| {}).await;
+
+              // yt-dlp job তৈরি — Prism-এর YtDlpJob স্ট্রাকচার অনুযায়ী
+              let job = YtDlpJob {
+                  url: url.clone(),
+                  args: vec![
+                      "-f".into(), "bestvideo+bestaudio/best".into(),
+                      "--merge-output-format".into(), "mp4".into(),
+                      "--no-playlist".into(),
+                  ],
+                  output_dir: dir.clone(),
+                  context: RequestContext::default(),
+                  reason: "ios-manual".into(),
+                  section: None,
+              };
+
+              let (tx, mut rx) = unbounded_channel();
+              let cancel = CancellationToken::new();
+
+              // progress forwarding → Tauri events
+              let app_clone = app.clone();
+              tokio::spawn(async move {
+                  while let Some(p) = rx.recv().await {
+                      let _ = app_clone.emit("download://progress", serde_json::json!({
+                          "filename": "video", "bytes": 0, "total": 0,
+                          "stage": format!("{:?}", p.stage)
+                      }));
+                  }
+              });
+
+              let file = svc.run_ytdlp(&job, tx, cancel).await
+                  .map_err(|e| format!("Prism video error: {e}"))?;
+
+              Ok(file.to_string_lossy().to_string())
+          }
+
+          #[command]
+          pub fn downloads_path() -> Result<String, String> {
+              downloads_dir().map(|p| p.to_string_lossy().to_string())
+          }
+          EOF
+
+          cat > app/src-tauri/src/lib.rs << 'EOF'
+          mod download;
+
+          #[cfg_attr(mobile, tauri::mobile_entry_point)]
+          pub fn run() {
+              tauri::Builder::default()
+                  .invoke_handler(tauri::generate_handler![
+                      download::download_url,
+                      download::video_download,
+                      download::downloads_path,
+                  ])
+                  .setup(|_app| { let _ = download::downloads_path(); Ok(()) })
+                  .run(tauri::generate_context!())
+                  .expect("error while running tauri application");
+          }
+          EOF
+
+          echo "✅ Rust backend written (prism-video + direct)"
+
+      # ============================================================
+      # WRITE FRONTEND — two buttons
+      # ============================================================
+      - name: Write frontend
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p app/dist
+
+          cat > app/dist/index.html << 'EOF'
+          <!doctype html>
+          <html lang="en"><head>
+          <meta charset="utf-8"/>
+          <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover"/>
+          <title>Prism iOS Downloader</title>
+          <style>
+            :root{color-scheme:dark}*{box-sizing:border-box}
+            body{font-family:-apple-system,system-ui,sans-serif;margin:0;padding:20px;
+              background:#0d1117;color:#e6edf3;padding-top:calc(env(safe-area-inset-top)+16px);
+              padding-bottom:calc(env(safe-area-inset-bottom)+16px)}
+            h1{font-size:22px;margin:0 0 4px}.sub{color:#8b949e;font-size:13px;margin-bottom:16px}
+            input[type=url]{width:100%;padding:14px;border-radius:10px;border:1px solid #30363d;
+              background:#161b22;color:#e6edf3;font-size:16px}
+            button{width:100%;margin-top:10px;padding:14px;border-radius:10px;border:none;
+              font-size:16px;font-weight:600;background:#2f81f7;color:#fff}
+            button.alt{background:#238636}button:disabled{opacity:.5}
+            .card{margin-top:16px;padding:14px;background:#161b22;border:1px solid #30363d;
+              border-radius:10px;font-size:13px;word-break:break-all}
+            .progress{height:6px;background:#30363d;border-radius:3px;overflow:hidden;margin-top:8px}
+            .progress>div{height:100%;background:#2f81f7;transition:width .2s}
+            .ok{color:#3fb950}.err{color:#f85149}.hint{color:#8b949e;font-size:12px;margin-top:8px}
+          </style></head><body>
+            <h1>⬇️ Prism iOS Downloader</h1>
+            <div class="sub">Direct URL বা Prism video system (yt-dlp)</div>
+            <input id="url" type="url" placeholder="https://example.com/video.mp4" autocomplete="off"/>
+            <button id="direct" onclick="dl('direct')">Direct Download (any URL)</button>
+            <button id="video" class="alt" onclick="dl('video')">Video Download (Prism / yt-dlp)</button>
+            <div class="card" id="status">Ready.</div>
+            <div class="card"><b>📁 Save location:</b><br>Files → On My iPhone → <b>Prism</b> → <b>PrismDownloads</b></div>
+            <div class="hint">Direct: যেকোনো .mp4/.mp3/.m3u8 লিংক। Video: Prism-এর yt-dlp system — device-এ yt-dlp+ffmpeg থাকলে YouTube/1800+ site কাজ করবে (jailbroken/TrollStore + Procursus)।</div>
+            <script>
+              const invoke=window.__TAURI__.core.invoke, listen=window.__TAURI__.event.listen;
+              const statusEl=document.getElementById('status');
+              function fmt(b){if(!b)return'0 B';const u=['B','KB','MB','GB'];let i=0,n=b;
+                while(n>=1024&&i<u.length-1){n/=1024;i++}return n.toFixed(1)+' '+u[i]}
+              listen('download://progress',e=>{const p=e.payload;
+                const pct=p.total?Math.round(p.bytes/p.total*100):0;
+                statusEl.innerHTML=`<div><b>${p.filename||'file'}</b></div>
+                  <div class="progress"><div style="width:${pct}%"></div></div>
+                  <div>${fmt(p.bytes)} ${p.total?'/ '+fmt(p.total):''} ${pct?'('+pct+'%)':''} ${p.stage||''}</div>`});
+              async function dl(mode){
+                const url=document.getElementById('url').value.trim();if(!url)return;
+                const b1=document.getElementById('direct'),b2=document.getElementById('video');
+                b1.disabled=b2.disabled=true;statusEl.textContent='Starting…';
+                try{
+                  const cmd=mode==='direct'?'download_url':'video_download';
+                  const path=await invoke(cmd,{url});
+                  statusEl.innerHTML=`<span class="ok">✅ Saved:</span> ${path}`;
+                }catch(e){
+                  statusEl.innerHTML=`<span class="err">❌ ${e}</span>`;
+                }finally{b1.disabled=b2.disabled=false}
+              }
+            </script>
+          </body></html>
+          EOF
+          echo "✅ Frontend written"
+
+      - name: Write Tauri config
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat > app/src-tauri/tauri.conf.json << 'EOF'
+          {
+            "$schema": "https://schema.tauri.app/config/2",
+            "productName": "Prism",
+            "version": "0.1.0",
+            "identifier": "com.prism.downloader",
+            "build": { "frontendDist": "../dist" },
+            "app": {
+              "windows": [{ "title": "Prism", "width": 420, "height": 800, "resizable": false }],
+              "withGlobalTauri": true,
+              "security": { "csp": null }
+            },
+            "bundle": {
+              "active": true,
+              "targets": "all",
+              "icon": ["icons/32x32.png","icons/128x128.png","icons/icon.icns","icons/icon.ico"],
+              "iOS": { "minimumSystemVersion": "14.0" }
+            }
+          }
+          EOF
+          echo "✅ tauri.conf.json written"
+
+      - name: Verify Tauri CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          npx tauri ios build --help | grep -q -- "--no-sign" || { echo "❌ Tauri CLI too old"; exit 1; }
+
+      - name: Init iOS project
         shell: bash
         run: |
           set -euo pipefail
           rm -rf app/src-tauri/gen/apple
-          cd app
-          npx tauri ios init --ci
+          cd app && npx tauri ios init --ci
 
-      # ---------- 7. Patch Info.plist so downloads are visible in Files app ----------
-      - name: Patch Info.plist for Files app access
+      - name: Patch Info.plist
         shell: bash
         run: |
           set -euo pipefail
           PLIST="$(find app/src-tauri/gen/apple -name Info.plist | head -1)"
-          if [ -z "$PLIST" ] || [ ! -f "$PLIST" ]; then
-            echo "⚠️ Info.plist not found — skipping patch"
-            exit 0
-          fi
-          echo "Patching: $PLIST"
-
+          [ -z "$PLIST" ] && { echo "⚠️ no plist"; exit 0; }
           PB=/usr/libexec/PlistBuddy
-
-          # Show downloaded files in Files app
-          $PB -c "Add :UIFileSharingEnabled bool true" "$PLIST" 2>/dev/null \
-            || $PB -c "Set :UIFileSharingEnabled true" "$PLIST"
-
-          $PB -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST" 2>/dev/null \
-            || $PB -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
-
-          # Allow HTTP (non-HTTPS) media URLs — needed for some servers
+          $PB -c "Add :UIFileSharingEnabled bool true" "$PLIST" 2>/dev/null || $PB -c "Set :UIFileSharingEnabled true" "$PLIST"
+          $PB -c "Add :LSSupportsOpeningDocumentsInPlace bool true" "$PLIST" 2>/dev/null || $PB -c "Set :LSSupportsOpeningDocumentsInPlace true" "$PLIST"
           $PB -c "Add :NSAppTransportSecurity dict" "$PLIST" 2>/dev/null || true
           $PB -c "Add :NSAppTransportSecurity:NSAllowsArbitraryLoads bool true" "$PLIST" 2>/dev/null || true
+          echo "✅ patched"
 
-          echo "✅ Info.plist patched:"
-          $PB -c "Print :UIFileSharingEnabled" "$PLIST"
-          $PB -c "Print :LSSupportsOpeningDocumentsInPlace" "$PLIST"
-
-      # ---------- 8. Build unsigned IPA ----------
-      - name: Build unsigned iOS IPA
+      - name: Build unsigned IPA
         shell: bash
         run: |
           set -euo pipefail
-          cd app
-          npx tauri ios build --no-sign --target aarch64
+          cd app && npx tauri ios build --no-sign --target aarch64
 
-      # ---------- 9. Collect IPA ----------
-      - name: Collect unsigned IPA
+      - name: Collect IPA
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p dist/ios
-          IPA_PATH="$(find app/src-tauri/gen/apple/build -name '*.ipa' | head -1)"
-          if [ -z "$IPA_PATH" ]; then
-            echo "❌ No IPA found under gen/apple/build"
-            echo "--- listing build dir ---"
-            find app/src-tauri/gen/apple/build -maxdepth 4 -type f || true
-            exit 1
-          fi
-          cp "$IPA_PATH" dist/ios/Prism-Unsigned.ipa
+          IPA="$(find app/src-tauri/gen/apple/build -name '*.ipa' | head -1)"
+          [ -z "$IPA" ] && { echo "❌ No IPA"; exit 1; }
+          cp "$IPA" dist/ios/Prism-Unsigned.ipa
           ls -lh dist/ios/
 
-      # ---------- 10. Upload IPA as artifact ----------
-      - name: Upload unsigned IPA as artifact
-        uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v4
         with:
           name: prism-ios-unsigned-ipa
           path: dist/ios/Prism-Unsigned.ipa
           retention-days: 14
 
-      # ---------- 11. Attach to GitHub Release when a tag is pushed ----------
-      - name: Attach IPA to Release (on tag)
+      - name: Attach to Release (on tag)
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
