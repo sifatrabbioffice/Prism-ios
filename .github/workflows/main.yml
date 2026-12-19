@@ -1,0 +1,85 @@
+name: Build iOS IPA
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  build-ios:
+    runs-on: macos-latest
+
+    steps:
+      - name: Checkout Code
+        uses: actions/checkout@v4
+
+      - name: Patch tauri.conf.json (remove invalid "ios" target)
+        run: |
+          cd app
+          python3 - <<'EOF'
+          import json
+          p = "tauri.conf.json"
+          with open(p) as f:
+              cfg = json.load(f)
+          bundle = cfg.setdefault("bundle", {})
+          targets = bundle.get("targets")
+          if isinstance(targets, list) and "ios" in targets:
+              targets = [t for t in targets if t != "ios"]
+              bundle["targets"] = targets if targets else "all"
+              with open(p, "w") as f:
+                  json.dump(cfg, f, indent=2)
+          print("targets now:", bundle.get("targets"))
+          EOF
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 20
+
+      - name: Setup Rust (with iOS targets)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - name: Install CocoaPods
+        run: brew install cocoapods
+
+      - name: Install JS dependencies
+        working-directory: app
+        run: |
+          if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: Install Tauri CLI v2
+        working-directory: app
+        run: npm install -D @tauri-apps/cli@^2
+
+      - name: Init iOS project
+        working-directory: app
+        run: npx tauri ios init --ci
+
+      - name: Build iOS app (unsigned)
+        working-directory: app
+        run: npx tauri ios build --debug
+
+      - name: Locate built .app
+        id: locate
+        run: |
+          APP=$(find app -name "*.app" -type d -not -path "*/target/*" | head -1)
+          echo "APP=$APP" >> "$GITHUB_OUTPUT"
+          echo "Found: $APP"
+
+      - name: Package unsigned IPA
+        run: |
+          set -e
+          APP="${{ steps.locate.outputs.APP }}"
+          if [ -z "$APP" ]; then echo "No .app found"; exit 1; fi
+          mkdir -p build/Payload
+          cp -R "$APP" build/Payload/
+          cd build
+          zip -r ios.ipa Payload
+
+      - name: Upload IPA Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ios-ipa
+          path: build/ios.ipa
