@@ -15,32 +15,29 @@ jobs:
       - name: Install xcodegen
         run: brew install xcodegen
 
-      # ---------- 1) Python.xcframework + python-stdlib ----------
+      # ---------- 1) Python.xcframework (3.13-b19 layout) ----------
       - name: Fetch Python.xcframework
         shell: bash
         run: |
           set -euo pipefail
           mkdir -p Frameworks
 
-          # Python 3.13 latest build — beeware release
-          # ট্যাগ বদলাতে চাইলে: https://github.com/beeware/Python-Apple-support/releases
           TAG="3.13-b19"
           PYVER="3.13"
           BUILD="${TAG#*-}"
           ASSET="Python-${PYVER}-iOS-support.${BUILD}.tar.gz"
           URL="https://github.com/beeware/Python-Apple-support/releases/download/${TAG}/${ASSET}"
 
-          echo "⬇️  $URL"
           curl -fL --retry 3 -o /tmp/python-ios.tar.gz "$URL"
           tar -xzf /tmp/python-ios.tar.gz -C Frameworks
 
-          # tarball root: Python.xcframework + python-stdlib (nested folder নেই)
           test -d Frameworks/Python.xcframework
-          test -d Frameworks/python-stdlib
-          echo "✅ Python runtime extracted:"
-          ls -la Frameworks
+          test -d Frameworks/Python.xcframework/lib/python3.13
+          test -d Frameworks/Python.xcframework/ios-arm64/Python.framework
+          test -d Frameworks/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload
+          echo "✅ Python.xcframework ready"
 
-      # ---------- 2) yt-dlp + certifi Python packages ----------
+      # ---------- 2) yt-dlp + certifi ----------
       - name: Fetch yt-dlp Python package
         shell: bash
         run: |
@@ -115,16 +112,15 @@ jobs:
                   guard !initialized else { return }
                   initialized = true
 
-                  guard let stdlib = Bundle.main.path(forResource: "python-stdlib", ofType: nil) else {
-                      print("❌ python-stdlib missing"); return
-                  }
-                  setenv("PYTHONHOME", stdlib, 1)
+                  // PYTHONHOME = app bundle root (contains lib/python3.13/)
+                  setenv("PYTHONHOME", Bundle.main.bundlePath, 1)
 
-                  guard let pkgs = Bundle.main.path(forResource: "PythonPackages", ofType: nil) else {
-                      print("❌ PythonPackages missing"); return
-                  }
-                  let old = ProcessInfo.processInfo.environment["PYTHONPATH"] ?? ""
-                  setenv("PYTHONPATH", "\(pkgs):\(old)", 1)
+                  // PYTHONPATH = stdlib + lib-dynload + yt-dlp packages
+                  let root = Bundle.main.bundlePath
+                  let stdlib = "\(root)/lib/python3.13"
+                  let dynload = "\(stdlib)/lib-dynload"
+                  let packages = Bundle.main.path(forResource: "PythonPackages", ofType: nil) ?? ""
+                  setenv("PYTHONPATH", "\(stdlib):\(dynload):\(packages)", 1)
 
                   Py_Initialize()
                   print("✅ Python initialized")
@@ -165,7 +161,7 @@ jobs:
           }
           EOF
 
-      # ---------- 4) project.yml + Info.plist ----------
+      # ---------- 4) project.yml with correct resources ----------
       - name: Write project.yml
         shell: bash
         run: |
@@ -187,11 +183,9 @@ jobs:
               resources:
                 - path: PythonPackages
                   type: folder
-                - path: Frameworks/python-stdlib
-                  type: folder
               dependencies:
                 - framework: Frameworks/Python.xcframework
-                  embed: false
+                  embed: true
                 - package: PythonKit
                   product: PythonKit
                 - package: FFmpeg-iOS
@@ -201,6 +195,15 @@ jobs:
                 INFOPLIST_FILE: Info.plist
                 CODE_SIGNING_ALLOWED: "NO"
                 CODE_SIGNING_REQUIRED: "NO"
+              postBuildScripts:
+                - name: Copy Python stdlib into app bundle
+                  script: |
+                    set -e
+                    APP="$BUILT_PRODUCTS_DIR/$CONTENTS_FOLDER_PATH"
+                    mkdir -p "$APP/lib/python3.13"
+                    cp -R "$SRCROOT/Frameworks/Python.xcframework/lib/python3.13/" "$APP/lib/python3.13/"
+                    cp -R "$SRCROOT/Frameworks/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload/" "$APP/lib/python3.13/lib-dynload/"
+                    echo "✅ stdlib copied to $APP/lib/python3.13"
           packages:
             PythonKit:
               url: https://github.com/pvieito/PythonKit
@@ -224,11 +227,10 @@ jobs:
           </dict></plist>
           EOF
 
-      # ---------- 5) Generate Xcode project ----------
+      # ---------- 5) Generate & build ----------
       - name: Generate Xcode project
         run: xcodegen generate
 
-      # ---------- 6) Build unsigned archive ----------
       - name: Build unsigned archive
         run: |
           xcodebuild archive \
@@ -241,7 +243,6 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
-      # ---------- 7) Package IPA ----------
       - name: Package unsigned IPA
         run: |
           mkdir -p dist/Payload
