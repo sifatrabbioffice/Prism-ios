@@ -5,6 +5,10 @@ on:
   push:
     tags: ['v*']
 
+concurrency:
+  group: build-ios-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build:
     runs-on: macos-15
@@ -22,22 +26,26 @@ jobs:
           set -euo pipefail
           mkdir -p Frameworks
 
+          # Latest Python 3.13 build from beeware
+          # Releases: https://github.com/beeware/Python-Apple-support/releases
           TAG="3.13-b19"
           PYVER="3.13"
-          BUILD="${TAG#*-}"
+          BUILD="${TAG#*-}"          # 3.13-b19 → b19
           ASSET="Python-${PYVER}-iOS-support.${BUILD}.tar.gz"
           URL="https://github.com/beeware/Python-Apple-support/releases/download/${TAG}/${ASSET}"
 
+          echo "⬇️  $URL"
           curl -fL --retry 3 -o /tmp/python-ios.tar.gz "$URL"
           tar -xzf /tmp/python-ios.tar.gz -C Frameworks
 
+          # 3.13-b19 layout: no top-level python-stdlib
           test -d Frameworks/Python.xcframework
           test -d Frameworks/Python.xcframework/lib/python3.13
           test -d Frameworks/Python.xcframework/ios-arm64/Python.framework
           test -d Frameworks/Python.xcframework/ios-arm64/lib-arm64/python3.13/lib-dynload
           echo "✅ Python.xcframework ready"
 
-      # ---------- 2) yt-dlp + certifi ----------
+      # ---------- 2) yt-dlp + certifi Python packages ----------
       - name: Fetch yt-dlp Python package
         shell: bash
         run: |
@@ -85,6 +93,8 @@ jobs:
                           .disabled(busy || url.isEmpty)
                       ProgressView(value: progress)
                       Text(status).font(.footnote).foregroundStyle(.secondary)
+                      Text("📁 Files → On My iPhone → Prism → PrismDownloads")
+                          .font(.caption).foregroundStyle(.secondary)
                       Spacer()
                   }.padding()
               }
@@ -112,18 +122,17 @@ jobs:
                   guard !initialized else { return }
                   initialized = true
 
-                  // PYTHONHOME = app bundle root (contains lib/python3.13/)
-                  setenv("PYTHONHOME", Bundle.main.bundlePath, 1)
-
-                  // PYTHONPATH = stdlib + lib-dynload + yt-dlp packages
+                  // PYTHONHOME → app bundle root (contains lib/python3.13/)
                   let root = Bundle.main.bundlePath
+                  setenv("PYTHONHOME", root, 1)
+
+                  // PYTHONPATH → stdlib + C-extensions + yt-dlp packages
                   let stdlib = "\(root)/lib/python3.13"
                   let dynload = "\(stdlib)/lib-dynload"
                   let packages = Bundle.main.path(forResource: "PythonPackages", ofType: nil) ?? ""
                   setenv("PYTHONPATH", "\(stdlib):\(dynload):\(packages)", 1)
 
-                  Py_Initialize()
-                  print("✅ Python initialized")
+                  print("✅ Python env configured — PythonKit auto-initializes on first import")
               }
 
               func download(url: String,
@@ -133,18 +142,23 @@ jobs:
                   DispatchQueue.global(qos: .userInitiated).async {
                       do {
                           let yt = Python.import("yt_dlp")
+
+                          let outtmpl = PythonObject("\(self.documentsDir())/%(title)s.%(ext)s")
+
                           let opts: PythonObject = [
                               "format": "bestvideo+bestaudio/best",
-                              "outtmpl": "\(self.documentsDir())/%(title)s.%(ext)s",
+                              "outtmpl": outtmpl,
                               "merge_output_format": "mp4",
                               "no_playlist": true,
                               "quiet": true,
                           ]
+
                           let hook: PythonObject = PythonObject { d in
                               if let pct = d["_percent"] { onProgress(pct.double ?? 0) }
                           }
-                          opts["progress_hooks"] = [hook]
-                          try yt.YoutubeDL(opts).download([url])
+                          opts["progress_hooks"] = PythonObject([hook])
+
+                          try yt.YoutubeDL(opts).download(PythonObject([url]))
                           completion("✅ Saved to Files → Prism")
                       } catch {
                           completion("❌ \(error)")
@@ -161,7 +175,7 @@ jobs:
           }
           EOF
 
-      # ---------- 4) project.yml with correct resources ----------
+      # ---------- 4) project.yml + Info.plist ----------
       - name: Write project.yml
         shell: bash
         run: |
@@ -220,6 +234,7 @@ jobs:
             <key>CFBundleDisplayName</key><string>Prism</string>
             <key>CFBundleIdentifier</key><string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
             <key>CFBundleVersion</key><string>1</string>
+            <key>CFBundleShortVersionString</key><string>1.0</string>
             <key>UIFileSharingEnabled</key><true/>
             <key>LSSupportsOpeningDocumentsInPlace</key><true/>
             <key>NSAppTransportSecurity</key>
@@ -227,12 +242,15 @@ jobs:
           </dict></plist>
           EOF
 
-      # ---------- 5) Generate & build ----------
+      # ---------- 5) Generate Xcode project ----------
       - name: Generate Xcode project
         run: xcodegen generate
 
+      # ---------- 6) Build unsigned archive ----------
       - name: Build unsigned archive
+        shell: bash
         run: |
+          set -euo pipefail
           xcodebuild archive \
             -project PrismDownloader.xcodeproj \
             -scheme PrismDownloader \
@@ -243,15 +261,28 @@ jobs:
             CODE_SIGNING_REQUIRED=NO \
             CODE_SIGNING_ALLOWED=NO
 
+      # ---------- 7) Package unsigned IPA ----------
       - name: Package unsigned IPA
+        shell: bash
         run: |
+          set -euo pipefail
           mkdir -p dist/Payload
           cp -R build/Prism.xcarchive/Products/Applications/PrismDownloader.app dist/Payload/
           cd dist && zip -r Prism-Unsigned.ipa Payload
           ls -lh Prism-Unsigned.ipa
 
-      - uses: actions/upload-artifact@v4
+      - name: Upload unsigned IPA
+        uses: actions/upload-artifact@v4
         with:
           name: prism-ios-unsigned-ipa
           path: dist/Prism-Unsigned.ipa
           retention-days: 14
+
+      - name: Attach IPA to Release (on tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: dist/Prism-Unsigned.ipa
+          generate_release_notes: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
