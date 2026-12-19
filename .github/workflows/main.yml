@@ -13,6 +13,40 @@ jobs:
       - name: Checkout Code
         uses: actions/checkout@v4
 
+      - name: Discover project paths
+        id: paths
+        run: |
+          set -e
+          TAURI_CONF=$(find . -maxdepth 5 -name tauri.conf.json -not -path "*/node_modules/*" -not -path "*/target/*" | head -1)
+          if [ -z "$TAURI_CONF" ]; then
+            echo "❌ tauri.conf.json not found anywhere. Repo tree:"
+            find . -maxdepth 4 -type f -name "*.json" | head -50
+            exit 1
+          fi
+          SRC_TAURI=$(dirname "$TAURI_CONF")
+          TAURI_DIR=$(dirname "$SRC_TAURI")
+          PKG_JSON="$TAURI_DIR/package.json"
+          CARGO_TOML="$SRC_TAURI/Cargo.toml"
+          MAIN_RS="$SRC_TAURI/src/main.rs"
+          LIB_RS="$SRC_TAURI/src/lib.rs"
+
+          echo "TAURI_CONF=$TAURI_CONF" >> "$GITHUB_OUTPUT"
+          echo "SRC_TAURI=$SRC_TAURI" >> "$GITHUB_OUTPUT"
+          echo "TAURI_DIR=$TAURI_DIR" >> "$GITHUB_OUTPUT"
+          echo "PKG_JSON=$PKG_JSON" >> "$GITHUB_OUTPUT"
+          echo "CARGO_TOML=$CARGO_TOML" >> "$GITHUB_OUTPUT"
+          echo "MAIN_RS=$MAIN_RS" >> "$GITHUB_OUTPUT"
+          echo "LIB_RS=$LIB_RS" >> "$GITHUB_OUTPUT"
+
+          echo "──────── discovered ────────"
+          echo "tauri.conf.json : $TAURI_CONF"
+          echo "src-tauri dir   : $SRC_TAURI"
+          echo "tauri app dir   : $TAURI_DIR"
+          echo "package.json    : $PKG_JSON (exists: $([ -f $PKG_JSON ] && echo yes || echo no))"
+          echo "Cargo.toml      : $CARGO_TOML (exists: $([ -f $CARGO_TOML ] && echo yes || echo no))"
+          echo "main.rs         : $MAIN_RS (exists: $([ -f $MAIN_RS ] && echo yes || echo no))"
+          echo "lib.rs          : $LIB_RS (exists: $([ -f $LIB_RS ] && echo yes || echo no))"
+
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
@@ -26,98 +60,91 @@ jobs:
       - name: Install system tools
         run: brew install cocoapods ffmpeg
 
-      - name: Install JS deps (app + extension)
+      - name: Install JS deps (tauri app)
+        env:
+          PKG: ${{ steps.paths.outputs.PKG_JSON }}
         run: |
-          npm ci --prefix app || npm install --prefix app
-          npm ci --prefix extension || npm install --prefix extension
-        continue-on-error: true
-
-      - name: Build browser extension (for bundling)
-        run: npm run build --prefix extension
-        continue-on-error: true
-
-      - name: Generate iOS icons (if icon source exists)
-        run: |
-          if [ -f app/src-tauri/icons/icon.png ]; then
-            npx --yes @tauri-apps/cli@^2 icon app/src-tauri/icons/icon.png || echo "icon gen skipped"
+          DIR=$(dirname "$PKG")
+          if [ -f "$PKG" ]; then
+            (npm ci --prefix "$DIR" || npm install --prefix "$DIR")
+          else
+            echo "no package.json at $PKG — skipping"
           fi
         continue-on-error: true
 
       - name: Patch Cargo.toml — comment out desktop-only deps
+        env:
+          CARGO: ${{ steps.paths.outputs.CARGO_TOML }}
         run: |
-          python3 - <<'EOF'
-          p = "app/src-tauri/Cargo.toml"
+          python3 - "$CARGO" <<'EOF'
+          import sys
+          p = sys.argv[1]
           txt = open(p).read()
-          DESKTOP_DEPS = [
-            "window-vibrancy",
-            "tauri-plugin-autostart",
-            "tauri-plugin-single-instance",
-            "tauri-plugin-global-shortcut",
-            "tauri-plugin-window-state",
-            "tauri-plugin-updater",
-            "arboard",
-            "prism-native-host",
-          ]
-          lines = txt.splitlines()
-          out, in_dep_section = [], None
-          for line in lines:
+          DESKTOP_DEPS = {
+            "window-vibrancy","tauri-plugin-autostart","tauri-plugin-single-instance",
+            "tauri-plugin-global-shortcut","tauri-plugin-window-state","tauri-plugin-updater",
+            "arboard","prism-native-host",
+          }
+          out, in_dep = [], False
+          for line in txt.splitlines():
               s = line.strip()
               if s.startswith("[") and "dependencies" in s and "target." not in s:
-                  in_dep_section = s
-                  out.append(line); continue
+                  in_dep = True; out.append(line); continue
               if s.startswith("["):
-                  in_dep_section = None
-                  out.append(line); continue
-              if in_dep_section:
-                  skip = any(
-                      s == d or s.startswith(d + " ") or s.startswith(d + "=") or s.startswith(d + ".")
-                      for d in DESKTOP_DEPS
-                  )
-                  if skip:
+                  in_dep = False; out.append(line); continue
+              if in_dep:
+                  key = s.split("=",1)[0].split(".",1)[0].strip().strip('"')
+                  if key in DESKTOP_DEPS:
                       out.append("# [ios-disabled] " + line); continue
               out.append(line)
-          open(p, "w").write("\n".join(out))
-          print("Cargo.toml patched")
+          open(p,"w").write("\n".join(out))
+          print("Cargo.toml patched:", p)
           EOF
         continue-on-error: true
 
-      - name: Patch main.rs — gate desktop modules
+      - name: Patch main.rs / lib.rs — gate desktop modules
+        env:
+          MAIN_RS: ${{ steps.paths.outputs.MAIN_RS }}
+          LIB_RS: ${{ steps.paths.outputs.LIB_RS }}
         run: |
-          python3 - <<'EOF'
-          import re, os
-          p = "app/src-tauri/src/main.rs"
-          if not os.path.exists(p):
-              print("main.rs not found, skipping"); raise SystemExit(0)
-          txt = open(p).read()
+          python3 - "$MAIN_RS" "$LIB_RS" <<'EOF'
+          import os, re, sys
           DESKTOP_MODS = {"tray","windows","updates","integration","send","packaged","announcements"}
-          out = []
-          for line in txt.splitlines():
-              m = re.match(r'^(mod|pub mod)\s+(\w+)\s*;', line)
-              if m and m.group(2) in DESKTOP_MODS:
-                  out.append('#[cfg(desktop)]')
-              out.append(line)
-          open(p, "w").write("\n".join(out))
-          print("main.rs patched")
+          for p in sys.argv[1:]:
+              if not os.path.exists(p):
+                  continue
+              out = []
+              for line in open(p).read().splitlines():
+                  m = re.match(r'^(pub\s+)?mod\s+(\w+)\s*;', line.strip())
+                  if m and m.group(2) in DESKTOP_MODS:
+                      out.append("#[cfg(desktop)]")
+                  out.append(line)
+              open(p,"w").write("\n".join(out))
+              print("patched:", p)
           EOF
         continue-on-error: true
 
-      - name: Patch base tauri.conf.json (remove "ios" from targets if present)
+      - name: Patch tauri.conf.json (remove "ios" target if any)
+        env:
+          CONF: ${{ steps.paths.outputs.TAURI_CONF }}
         run: |
-          python3 - <<'EOF'
-          import json
-          p = "app/src-tauri/tauri.conf.json"
+          python3 - "$CONF" <<'EOF'
+          import json, sys
+          p = sys.argv[1]
           cfg = json.load(open(p))
           b = cfg.setdefault("bundle", {})
           t = b.get("targets")
           if isinstance(t, list) and "ios" in t:
               b["targets"] = [x for x in t if x != "ios"] or "all"
-          json.dump(cfg, open(p, "w"), indent=2)
-          print("base config patched, targets:", b.get("targets"))
+          json.dump(cfg, open(p,"w"), indent=2)
+          print("targets now:", b.get("targets"))
           EOF
 
       - name: Create iOS config override
+        env:
+          SRC_TAURI: ${{ steps.paths.outputs.SRC_TAURI }}
         run: |
-          cat > app/src-tauri/tauri.ios.conf.json <<'EOF'
+          cat > "$SRC_TAURI/tauri.ios.conf.json" <<'EOF'
           {
             "app": {
               "windows": [
@@ -148,35 +175,52 @@ jobs:
             }
           }
           EOF
+          echo "override written to $SRC_TAURI/tauri.ios.conf.json"
 
       - name: Install Tauri CLI v2
-        run: npm install -D @tauri-apps/cli@^2 --prefix app
+        env:
+          TAURI_DIR: ${{ steps.paths.outputs.TAURI_DIR }}
+        run: |
+          if [ -f "$TAURI_DIR/package.json" ]; then
+            npm install -D @tauri-apps/cli@^2 --prefix "$TAURI_DIR"
+          else
+            npm install -g @tauri-apps/cli@^2
+          fi
 
       - name: Init iOS project (generates Swift + Xcode shell)
+        env:
+          TAURI_DIR: ${{ steps.paths.outputs.TAURI_DIR }}
         run: |
-          cd app
-          npx tauri ios init --ci 2>&1 || npx tauri ios init 2>&1
+          cd "$TAURI_DIR"
+          npx tauri ios init --ci 2>&1 || npx tauri ios init 2>&1 || true
         continue-on-error: true
 
       - name: Build iOS (unsigned debug)
+        env:
+          TAURI_DIR: ${{ steps.paths.outputs.TAURI_DIR }}
+          SRC_TAURI: ${{ steps.paths.outputs.SRC_TAURI }}
         run: |
-          cd app
-          npx tauri ios build --debug --config src-tauri/tauri.ios.conf.json 2>&1 | tee /tmp/ios-build.log
+          cd "$TAURI_DIR"
+          CONF_REL=$(python3 -c "import os,sys; print(os.path.relpath(sys.argv[1], sys.argv[2]))" "$SRC_TAURI/tauri.ios.conf.json" "$TAURI_DIR")
+          echo "Using config: $CONF_REL"
+          npx tauri ios build --debug --config "$CONF_REL" 2>&1 | tee /tmp/ios-build.log
         continue-on-error: true
 
-      - name: Show build log tail on failure
+      - name: Show build log tail
         if: failure()
         run: tail -200 /tmp/ios-build.log 2>/dev/null || true
 
       - name: Locate built .app
         id: locate
+        env:
+          SRC_TAURI: ${{ steps.paths.outputs.SRC_TAURI }}
         run: |
-          APP=$(find app/src-tauri/gen/apple -name "*.app" -type d 2>/dev/null | head -1)
+          APP=$(find "$SRC_TAURI/gen/apple" -name "*.app" -type d 2>/dev/null | head -1)
           echo "APP=$APP" >> "$GITHUB_OUTPUT"
           echo "Found: $APP"
           if [ -z "$APP" ]; then
             echo "--- gen tree ---"
-            find app/src-tauri/gen -maxdepth 4 -type d 2>/dev/null | head -50
+            find "$SRC_TAURI/gen" -maxdepth 4 -type d 2>/dev/null | head -50 || true
           fi
         continue-on-error: true
 
