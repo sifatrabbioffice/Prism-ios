@@ -300,10 +300,34 @@ jobs:
           find src-tauri/gen -maxdepth 4 -type d 2>/dev/null | head -30 || true
         continue-on-error: true
 
+      # ─────────────────────────────────────────────────────────
+      # FALLBACK: strip signing from generated Xcode project
+      # (tauri ios init bakes CODE_SIGN_IDENTITY = "iPhone Developer")
+      # ─────────────────────────────────────────────────────────
+      - name: Disable code signing in generated Xcode project
+        working-directory: app
+        run: |
+          PBX=$(find src-tauri/gen/apple -name project.pbxproj -type f 2>/dev/null | head -1)
+          if [ -z "$PBX" ]; then
+            echo "⚠️ no project.pbxproj found — skipping"
+            exit 0
+          fi
+          echo "patching: $PBX"
+          sed -i '' 's/CODE_SIGN_STYLE = Automatic;/CODE_SIGN_STYLE = Manual;/g' "$PBX"
+          sed -i '' 's/CODE_SIGN_IDENTITY = "iPhone Developer";/CODE_SIGN_IDENTITY = "";/g' "$PBX"
+          sed -i '' 's/CODE_SIGN_IDENTITY = "Apple Development";/CODE_SIGN_IDENTITY = "";/g' "$PBX"
+          sed -i '' 's/DEVELOPMENT_TEAM = .*;/DEVELOPMENT_TEAM = "";/g' "$PBX"
+          echo "--- remaining signing keys ---"
+          grep -n 'CODE_SIGN_STYLE\|CODE_SIGN_IDENTITY\|DEVELOPMENT_TEAM' "$PBX" | head -20 || true
+        continue-on-error: true
+
+      # ─────────────────────────────────────────────────────────
+      # Build unsigned: --no-sign skips signing (tauri-cli >= 2.11)
+      # ─────────────────────────────────────────────────────────
       - name: Build iOS (unsigned debug)
         working-directory: app
         run: |
-          npx tauri ios build --debug 2>&1 | tee /tmp/ios-build.log
+          npx tauri ios build --debug --no-sign 2>&1 | tee /tmp/ios-build.log
         continue-on-error: true
 
       - name: Show build log tail on failure
@@ -314,9 +338,15 @@ jobs:
         id: locate
         run: |
           APP=$(find app/src-tauri/gen/apple -name "*.app" -type d 2>/dev/null | head -1)
+          if [ -z "$APP" ]; then
+            APP=$(find "$HOME/Library/Developer/Xcode/DerivedData" -name "*.app" -type d -path "*iphoneos*" 2>/dev/null | head -1)
+          fi
           echo "APP=$APP" >> "$GITHUB_OUTPUT"
           echo "found: $APP"
-          [ -z "$APP" ] && find app/src-tauri/gen -maxdepth 4 2>/dev/null | head -50 || true
+          if [ -z "$APP" ]; then
+            echo "--- gen tree ---"
+            find app/src-tauri/gen -maxdepth 6 -type d 2>/dev/null | head -80 || true
+          fi
         continue-on-error: true
 
       - name: Package unsigned IPA
@@ -327,6 +357,7 @@ jobs:
           rm -rf build && mkdir -p build/Payload
           cp -R "$APP" build/Payload/
           cd build && zip -r Prism-unsigned.ipa Payload
+          ls -la
 
       - name: Upload IPA artifact
         if: steps.locate.outputs.APP != ''
@@ -342,3 +373,9 @@ jobs:
           name: ios-build-log
           path: /tmp/ios-build.log
         continue-on-error: true
+
+      - name: Fail if IPA was not produced
+        if: steps.locate.outputs.APP == ''
+        run: |
+          echo "❌ No .app produced — check the ios-build-log artifact for the exact error."
+          exit 1
