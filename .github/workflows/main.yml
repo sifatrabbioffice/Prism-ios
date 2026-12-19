@@ -1,381 +1,83 @@
-name: Build iOS IPA
+name: Build Unsigned iOS IPA
 
 on:
+  workflow_dispatch:  # Allows manual trigger from the Actions tab
   push:
-    branches: [main]
-  workflow_dispatch:
+    tags:
+      - 'v*'         # Optionally trigger on version tags
 
 jobs:
-  build-ios:
-    runs-on: macos-latest
-
+  build-ios-unsigned:
+    runs-on: macos-15
     steps:
-      - name: Checkout Code
+      - name: Checkout repository
         uses: actions/checkout@v4
 
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: 24
+          node-version: 22
+          cache: npm
 
-      - name: Setup Rust + iOS targets
+      - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+          targets: aarch64-apple-ios   # Device architecture for iPhone
 
       - name: Install CocoaPods
-        run: brew install cocoapods
-
-      # ─────────────────────────────────────────────────────────
-      # Scaffold a minimal Prism iOS app if source isn't present
-      # ─────────────────────────────────────────────────────────
-      - name: Scaffold Prism iOS app (if missing)
+        shell: bash
         run: |
-          set -e
-          if [ -f app/src-tauri/tauri.conf.json ]; then
-            echo "✓ Prism source already present — skipping scaffold"
-            exit 0
+          set -euo pipefail
+          if ! command -v pod >/dev/null 2>&1; then
+            brew install cocoapods
           fi
-          echo "ℹ️  No Prism source found — scaffolding minimal iOS app"
-          mkdir -p app/dist app/src-tauri/src app/src-tauri/capabilities app/src-tauri/icons
+          pod --version
 
-          cat > app/package.json <<'JSON'
-          {
-            "name": "prism-ios",
-            "version": "0.1.0",
-            "private": true,
-            "scripts": { "tauri": "tauri" },
-            "devDependencies": { "@tauri-apps/cli": "^2" }
-          }
-          JSON
+      - name: Install frontend dependencies
+        run: npm ci --prefix app
 
-          cat > app/dist/index.html <<'HTML'
-          <!doctype html>
-          <html lang="en">
-          <head>
-            <meta charset="utf-8" />
-            <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
-            <title>Prism</title>
-            <style>
-              * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
-              html, body { margin: 0; padding: 0; min-height: 100%;
-                font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
-                background: linear-gradient(135deg, #1a73e8 0%, #0b3d91 100%); color: #fff; }
-              .wrap { display: flex; flex-direction: column; min-height: 100vh;
-                padding: env(safe-area-inset-top) 20px env(safe-area-inset-bottom); }
-              header { padding: 24px 0 16px; text-align: center; }
-              h1 { margin: 0; font-size: 28px; font-weight: 700; letter-spacing: -0.5px; }
-              .sub { font-size: 14px; opacity: 0.8; margin-top: 4px; }
-              .card { background: rgba(255,255,255,0.12); border-radius: 16px;
-                padding: 20px; margin: 20px 0; backdrop-filter: blur(10px);
-                border: 1px solid rgba(255,255,255,0.15); }
-              label { display: block; font-size: 13px; opacity: 0.85; margin-bottom: 8px; }
-              input[type="url"] { width: 100%; padding: 14px 16px; border-radius: 12px;
-                border: 1px solid rgba(255,255,255,0.25); background: rgba(0,0,0,0.25);
-                color: #fff; font-size: 16px; outline: none; }
-              input[type="url"]::placeholder { color: rgba(255,255,255,0.5); }
-              button { width: 100%; padding: 16px; border-radius: 12px; border: none;
-                font-size: 16px; font-weight: 600; cursor: pointer; margin-top: 16px;
-                transition: transform 0.1s; }
-              .primary { background: #fff; color: #1a73e8; }
-              .primary:active { transform: scale(0.98); }
-              .primary:disabled { opacity: 0.5; cursor: not-allowed; }
-              .ghost { background: transparent; color: #fff;
-                border: 1px solid rgba(255,255,255,0.3); padding: 12px;
-                font-size: 14px; margin-top: 10px; }
-              .status { margin-top: 16px; padding: 14px; border-radius: 12px;
-                background: rgba(0,0,0,0.25); font-size: 13px; line-height: 1.5;
-                min-height: 44px; word-break: break-word; white-space: pre-wrap; }
-              .status.error { background: rgba(220,38,38,0.35); }
-              .status.ok { background: rgba(34,197,94,0.35); }
-              footer { margin-top: auto; padding: 20px 0; text-align: center;
-                font-size: 11px; opacity: 0.6; }
-            </style>
-          </head>
-          <body>
-            <div class="wrap">
-              <header><h1>Prism</h1><div class="sub">Download Manager · iOS</div></header>
-              <div class="card">
-                <label for="url">URL to download</label>
-                <input id="url" type="url" placeholder="https://example.com/file.zip"
-                  autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" />
-                <button id="go" class="primary">⬇ Download</button>
-                <button id="pingBtn" class="ghost">Ping Rust backend</button>
-                <div id="status" class="status">Ready.</div>
-              </div>
-              <footer>Rust + Tauri v2 · iPhone</footer>
-            </div>
-            <script>
-              const $ = (id) => document.getElementById(id);
-              const status = $("status"), go = $("go"), input = $("url");
-              function setStatus(msg, kind = "") {
-                status.textContent = msg;
-                status.className = "status" + (kind ? " " + kind : "");
-              }
-              async function invoke(cmd, args = {}) {
-                if (!window.__TAURI__) throw new Error("Tauri API not available");
-                return window.__TAURI__.core.invoke(cmd, args);
-              }
-              go.addEventListener("click", async () => {
-                const url = input.value.trim();
-                if (!url) { setStatus("Enter a URL first.", "error"); return; }
-                go.disabled = true; setStatus("Downloading…");
-                const t0 = Date.now();
-                try {
-                  const r = await invoke("download", { url });
-                  setStatus("✅ " + r + "\n⏱ " + (Date.now() - t0) + " ms", "ok");
-                } catch (e) {
-                  setStatus("❌ " + (e && e.message ? e.message : e), "error");
-                } finally { go.disabled = false; }
-              });
-              $("pingBtn").addEventListener("click", async () => {
-                try { setStatus("✓ " + await invoke("ping"), "ok"); }
-                catch (e) { setStatus("❌ " + (e && e.message ? e.message : e), "error"); }
-              });
-            </script>
-          </body>
-          </html>
-          HTML
-
-          cat > app/src-tauri/Cargo.toml <<'TOML'
-          [package]
-          name = "prism-ios"
-          version = "0.1.0"
-          edition = "2021"
-
-          [lib]
-          name = "prism_ios_lib"
-          crate-type = ["staticlib", "cdylib", "rlib"]
-
-          [build-dependencies]
-          tauri-build = { version = "2", features = [] }
-
-          [dependencies]
-          tauri = { version = "2", features = [] }
-          tauri-plugin-opener = "2"
-          serde = { version = "1", features = ["derive"] }
-          serde_json = "1"
-          ureq = { version = "2", features = ["tls"] }
-          TOML
-
-          cat > app/src-tauri/build.rs <<'RS'
-          fn main() {
-              tauri_build::build()
-          }
-          RS
-
-          cat > app/src-tauri/src/main.rs <<'RS'
-          #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
-
-          fn main() {
-              prism_ios_lib::run()
-          }
-          RS
-
-          cat > app/src-tauri/src/lib.rs <<'RS'
-          use std::fs;
-          use std::io::Read;
-          use tauri::Manager;
-
-          #[cfg_attr(mobile, tauri::mobile_entry_point)]
-          pub fn run() {
-              tauri::Builder::default()
-                  .plugin(tauri_plugin_opener::init())
-                  .invoke_handler(tauri::generate_handler![download, ping])
-                  .run(tauri::generate_context!())
-                  .expect("error while running Prism");
-          }
-
-          #[tauri::command]
-          fn ping() -> String {
-              "pong from Rust ✓".into()
-          }
-
-          #[tauri::command]
-          async fn download(url: String, app: tauri::AppHandle) -> Result<String, String> {
-              tauri::async_runtime::spawn_blocking(move || do_download(&url, &app))
-                  .await
-                  .map_err(|e| format!("join error: {e}"))?
-          }
-
-          fn do_download(url: &str, app: &tauri::AppHandle) -> Result<String, String> {
-              let dir = app
-                  .path()
-                  .app_data_dir()
-                  .map_err(|e| format!("path error: {e}"))?
-                  .join("downloads");
-              fs::create_dir_all(&dir).map_err(|e| format!("mkdir error: {e}"))?;
-
-              let fname = url
-                  .rsplit('/')
-                  .next()
-                  .filter(|s| !s.is_empty() && *s != "..")
-                  .unwrap_or("download.bin");
-              let fname = fname.split('?').next().unwrap_or("download.bin");
-              let path = dir.join(fname);
-
-              let resp = ureq::get(url)
-                  .call()
-                  .map_err(|e| format!("http error: {e}"))?;
-              let mut reader = resp.into_reader();
-              let mut buf = Vec::new();
-              reader
-                  .read_to_end(&mut buf)
-                  .map_err(|e| format!("read error: {e}"))?;
-              fs::write(&path, &buf).map_err(|e| format!("write error: {e}"))?;
-
-              Ok(format!("{} ({} bytes)", path.display(), buf.len()))
-          }
-          RS
-
-          cat > app/src-tauri/tauri.conf.json <<'JSON'
-          {
-            "$schema": "https://schema.tauri.app/config/2",
-            "productName": "Prism",
-            "version": "0.1.0",
-            "identifier": "com.prism.ios",
-            "build": { "frontendDist": "../dist" },
-            "app": {
-              "withGlobalTauri": true,
-              "windows": [
-                { "label": "main", "title": "Prism",
-                  "width": 900, "height": 700, "visible": true }
-              ],
-              "security": { "csp": null }
-            },
-            "bundle": {
-              "active": true,
-              "targets": ["app"],
-              "icon": ["icons/icon.png"],
-              "iOS": {
-                "minimumSystemVersion": "14.0"
-              }
-            }
-          }
-          JSON
-
-          cat > app/src-tauri/capabilities/default.json <<'JSON'
-          {
-            "identifier": "default",
-            "description": "Default capability",
-            "windows": ["main"],
-            "permissions": ["core:default", "opener:default"]
-          }
-          JSON
-
-          python3 - <<'PY'
-          import struct, zlib
-          W = H = 1024
-          def chunk(t, d):
-              c = t + d
-              return struct.pack(">I", len(d)) + c + struct.pack(">I", zlib.crc32(c) & 0xffffffff)
-          raw = b"".join(b"\x00" + b"\x1a\x73\xe8\xff" * W for _ in range(H))
-          png = b"\x89PNG\r\n\x1a\n"
-          png += chunk(b"IHDR", struct.pack(">IIBBBBB", W, H, 8, 6, 0, 0, 0))
-          png += chunk(b"IDAT", zlib.compress(raw, 9))
-          png += chunk(b"IEND", b"")
-          open("/tmp/prism-icon.png", "wb").write(png)
-          PY
-
-          echo "✅ Scaffolded minimal Prism iOS app"
-          ls -la app app/src-tauri app/dist
-
-      - name: Install JS deps + Tauri CLI
-        working-directory: app
+      - name: Verify Tauri CLI supports --no-sign
+        shell: bash
         run: |
-          npm install
-          npx tauri --version
-
-      - name: Generate iOS icon set
-        working-directory: app
-        run: |
-          npx tauri icon /tmp/prism-icon.png || echo "⚠️ tauri icon failed (continuing)"
-        continue-on-error: true
-
-      - name: Init iOS project (generates Swift + Xcode)
-        working-directory: app
-        run: |
-          npx tauri ios init --ci 2>&1 || npx tauri ios init 2>&1 || true
-          echo "--- gen tree ---"
-          find src-tauri/gen -maxdepth 4 -type d 2>/dev/null | head -30 || true
-        continue-on-error: true
-
-      # ─────────────────────────────────────────────────────────
-      # FALLBACK: strip signing from generated Xcode project
-      # (tauri ios init bakes CODE_SIGN_IDENTITY = "iPhone Developer")
-      # ─────────────────────────────────────────────────────────
-      - name: Disable code signing in generated Xcode project
-        working-directory: app
-        run: |
-          PBX=$(find src-tauri/gen/apple -name project.pbxproj -type f 2>/dev/null | head -1)
-          if [ -z "$PBX" ]; then
-            echo "⚠️ no project.pbxproj found — skipping"
-            exit 0
+          set -euo pipefail
+          if ! npx tauri ios build --help | grep -q -- "--no-sign"; then
+            echo "The installed Tauri CLI does not support ios build --no-sign."
+            exit 1
           fi
-          echo "patching: $PBX"
-          sed -i '' 's/CODE_SIGN_STYLE = Automatic;/CODE_SIGN_STYLE = Manual;/g' "$PBX"
-          sed -i '' 's/CODE_SIGN_IDENTITY = "iPhone Developer";/CODE_SIGN_IDENTITY = "";/g' "$PBX"
-          sed -i '' 's/CODE_SIGN_IDENTITY = "Apple Development";/CODE_SIGN_IDENTITY = "";/g' "$PBX"
-          sed -i '' 's/DEVELOPMENT_TEAM = .*;/DEVELOPMENT_TEAM = "";/g' "$PBX"
-          echo "--- remaining signing keys ---"
-          grep -n 'CODE_SIGN_STYLE\|CODE_SIGN_IDENTITY\|DEVELOPMENT_TEAM' "$PBX" | head -20 || true
-        continue-on-error: true
 
-      # ─────────────────────────────────────────────────────────
-      # Build unsigned: --no-sign skips signing (tauri-cli >= 2.11)
-      # ─────────────────────────────────────────────────────────
-      - name: Build iOS (unsigned debug)
-        working-directory: app
+      - name: Initialize iOS project
+        shell: bash
         run: |
-          npx tauri ios build --debug --no-sign 2>&1 | tee /tmp/ios-build.log
-        continue-on-error: true
+          set -euo pipefail
+          # Prism's iOS project is generated under app/src-tauri/gen/apple
+          rm -rf app/src-tauri/gen/apple
+          cd app
+          npx tauri ios init --ci
 
-      - name: Show build log tail on failure
-        if: failure()
-        run: tail -200 /tmp/ios-build.log 2>/dev/null || true
-
-      - name: Locate built .app
-        id: locate
+      - name: Build unsigned iOS IPA
+        shell: bash
         run: |
-          APP=$(find app/src-tauri/gen/apple -name "*.app" -type d 2>/dev/null | head -1)
-          if [ -z "$APP" ]; then
-            APP=$(find "$HOME/Library/Developer/Xcode/DerivedData" -name "*.app" -type d -path "*iphoneos*" 2>/dev/null | head -1)
+          set -euo pipefail
+          cd app
+          npx tauri ios build --no-sign --target aarch64
+
+      - name: Collect unsigned IPA
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p dist/ios
+          # Tauri places the IPA under gen/apple/build/arm64/
+          IPA_PATH="$(find app/src-tauri/gen/apple/build -name '*.ipa' | head -1)"
+          if [ -z "$IPA_PATH" ]; then
+            echo "No IPA found!"
+            exit 1
           fi
-          echo "APP=$APP" >> "$GITHUB_OUTPUT"
-          echo "found: $APP"
-          if [ -z "$APP" ]; then
-            echo "--- gen tree ---"
-            find app/src-tauri/gen -maxdepth 6 -type d 2>/dev/null | head -80 || true
-          fi
-        continue-on-error: true
+          cp "$IPA_PATH" dist/ios/Prism-Unsigned.ipa
+          ls -lh dist/ios/
 
-      - name: Package unsigned IPA
-        if: steps.locate.outputs.APP != ''
-        run: |
-          set -e
-          APP="${{ steps.locate.outputs.APP }}"
-          rm -rf build && mkdir -p build/Payload
-          cp -R "$APP" build/Payload/
-          cd build && zip -r Prism-unsigned.ipa Payload
-          ls -la
-
-      - name: Upload IPA artifact
-        if: steps.locate.outputs.APP != ''
+      - name: Upload unsigned IPA as artifact
         uses: actions/upload-artifact@v4
         with:
-          name: Prism-iOS-IPA
-          path: build/Prism-unsigned.ipa
-
-      - name: Upload build log (always)
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: ios-build-log
-          path: /tmp/ios-build.log
-        continue-on-error: true
-
-      - name: Fail if IPA was not produced
-        if: steps.locate.outputs.APP == ''
-        run: |
-          echo "❌ No .app produced — check the ios-build-log artifact for the exact error."
-          exit 1
+          name: prism-ios-unsigned-ipa
+          path: dist/ios/Prism-Unsigned.ipa
+          retention-days: 7
